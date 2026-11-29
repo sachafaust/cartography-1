@@ -769,3 +769,13 @@ def test_transform_role_trust_policies_sets_permissions_boundary():
 
     assert transformed.role_data[0]["permissions_boundary_arn"] == BOUNDARY_POLICY_ARN
     assert transformed.role_data[0]["permissions_boundary_type"] == "Policy"
+
+
+def test_transform_policy_statements_stores_empty_condition_as_empty_map_list():
+    statements = iam._transform_policy_statements(
+        [{"Effect": "Deny", "Action": "*", "Resource": "*", "Condition": {}}],
+        "policy-id",
+    )
+
+    # The aws_iam_principal_privileges analysis job matches this stored form.
+    assert statements[0]["Condition"] == "[{}]"

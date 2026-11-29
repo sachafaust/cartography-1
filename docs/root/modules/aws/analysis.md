@@ -174,3 +174,55 @@ The checks read the graph, so they only see what the syncs loaded.
   account are kept, and new ones in the failed region are missing.
 - Application-layer forwarding, such as a proxy task that relays internet
   traffic to another service.
+
+## IAM administrator and high-privilege principals
+
+The `aws_iam_principal_privileges` analysis job runs once per account after the
+IAM sync. It sets two flags on every `AWSUser`, `AWSRole`, and `AWSGroup` in the
+account:
+
+- `is_admin` is `true` when the principal's identity-based policies grant `*`
+  (or `*:*`) on resource `*`, or attach the AWS managed `AdministratorAccess`
+  policy.
+- `has_high_privileges` is `true` when `is_admin` is `true`, or when the
+  policies grant `iam:*`, `sts:*`, or `organizations:*` on resource `*`, or
+  attach the AWS managed `IAMFullAccess` policy.
+
+A user also holds the policies of the groups it belongs to. Each run sets
+`privileges_checked_at` to its update tag.
+
+The job sets a flag only when the graph proves the grant:
+
+- An `Allow` statement counts only when it has no `Condition`, no `NotAction`,
+  and no `NotResource`. Such statements can grant the same access, but the job
+  cannot prove that they do, so they leave the flag `false`.
+- An unconditional `Deny` on every resource cancels the scope that it touches.
+  A `Deny` of any action takes away full administrator access. A `Deny` of
+  `iam:*` or any `iam:` action takes away the `iam:*` scope. A `Deny` with
+  `NotAction` cancels every scope. A `Deny` with `NotResource` counts as a
+  `Deny` on every resource. A conditional `Deny` is ignored, because it may not
+  apply. An empty `Condition` block limits nothing, so a `Deny` that carries it
+  is unconditional.
+- An `Allow` statement counts only when the IAM sync of the same run loaded
+  it. The sync does not delete the old statements of a managed policy, so an
+  `Allow` from an earlier run may no longer be in the policy. A `Deny` counts
+  whatever run loaded it, so a `Deny` that left a managed policy can keep a
+  flag `false`.
+- Action names match without regard to case, as in IAM. The managed-policy
+  match uses the ARN suffix, so it works in every AWS partition.
+
+The job does not evaluate permissions boundaries, service control policies,
+session policies, or resource policies. `false` therefore does not prove that a
+principal is not an administrator, and `true` describes what the identity-based
+policies grant, before those other limits apply. Use
+`HAS_PERMISSIONS_BOUNDARY` to find principals whose boundary may lower what they
+can do. The job does not evaluate the account root user (`AWSRootPrincipal`),
+so its flags stay unset.
+
+```cypher
+MATCH (a:AWSAccount)-[:RESOURCE]->(p:AWSPrincipal)
+WHERE p.has_high_privileges = true
+OPTIONAL MATCH (p)-[:HAS_PERMISSIONS_BOUNDARY]->(boundary:AWSPolicy)
+RETURN a.id, p.arn, p.is_admin, boundary.arn
+ORDER BY a.id, p.arn
+```
