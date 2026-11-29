@@ -39,9 +39,13 @@ class RDSEngineLifecycle:
 # AWS Lambda runtime deprecation dates.
 # https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtimes.html
 # https://docs.aws.amazon.com/lambda/latest/dg/runtime-support-policy.html
-# Dates for runtimes that are not yet deprecated are AWS forecasts and can move.
-# Keep rows for deprecated runtimes: functions can keep running on them long
-# after AWS deprecates them.
+# The table has a row for every runtime in the AWS supported and deprecated
+# runtime tables, as of November 2026. Dates for runtimes that are not yet
+# deprecated are AWS forecasts and can move. Keep rows for deprecated runtimes:
+# functions can keep running on them long after AWS deprecates them.
+# Out of scope: functions on a customer-managed runtime report `custom`, and AWS
+# publishes no date for it. Functions deployed as container images report no
+# runtime.
 LAMBDA_RUNTIME_LIFECYCLE: tuple[LambdaRuntimeLifecycle, ...] = (
     # Node.js
     LambdaRuntimeLifecycle("nodejs", date(2016, 8, 30)),
@@ -57,6 +61,7 @@ LAMBDA_RUNTIME_LIFECYCLE: tuple[LambdaRuntimeLifecycle, ...] = (
     LambdaRuntimeLifecycle("nodejs20.x", date(2026, 4, 30)),
     LambdaRuntimeLifecycle("nodejs22.x", date(2027, 5, 30)),
     LambdaRuntimeLifecycle("nodejs24.x", date(2028, 4, 30)),
+    LambdaRuntimeLifecycle("nodejs26.x", date(2029, 4, 30)),
     # Python
     LambdaRuntimeLifecycle("python2.7", date(2021, 7, 15)),
     LambdaRuntimeLifecycle("python3.6", date(2022, 7, 18)),
@@ -67,11 +72,18 @@ LAMBDA_RUNTIME_LIFECYCLE: tuple[LambdaRuntimeLifecycle, ...] = (
     LambdaRuntimeLifecycle("python3.11", date(2027, 6, 30)),
     LambdaRuntimeLifecycle("python3.12", date(2028, 10, 31)),
     LambdaRuntimeLifecycle("python3.13", date(2029, 6, 30)),
+    LambdaRuntimeLifecycle("python3.14", date(2029, 6, 30)),
+    LambdaRuntimeLifecycle("python3.15", date(2029, 6, 30)),
     # Java
     LambdaRuntimeLifecycle("java8", date(2024, 1, 8)),
     LambdaRuntimeLifecycle("java8.al2", date(2027, 6, 30)),
     LambdaRuntimeLifecycle("java11", date(2027, 6, 30)),
     LambdaRuntimeLifecycle("java17", date(2027, 6, 30)),
+    LambdaRuntimeLifecycle("java8.al2023", date(2029, 6, 30)),
+    LambdaRuntimeLifecycle("java11.al2023", date(2029, 6, 30)),
+    LambdaRuntimeLifecycle("java17.al2023", date(2029, 6, 30)),
+    LambdaRuntimeLifecycle("java21", date(2029, 6, 30)),
+    LambdaRuntimeLifecycle("java25", date(2029, 6, 30)),
     # .NET
     LambdaRuntimeLifecycle("dotnetcore1.0", date(2019, 6, 27)),
     LambdaRuntimeLifecycle("dotnetcore2.0", date(2019, 5, 30)),
@@ -81,15 +93,20 @@ LAMBDA_RUNTIME_LIFECYCLE: tuple[LambdaRuntimeLifecycle, ...] = (
     LambdaRuntimeLifecycle("dotnet6", date(2024, 12, 20)),
     LambdaRuntimeLifecycle("dotnet7", date(2024, 5, 14)),
     LambdaRuntimeLifecycle("dotnet8", date(2026, 11, 10)),
+    LambdaRuntimeLifecycle("dotnet9", date(2026, 11, 10)),
+    LambdaRuntimeLifecycle("dotnet10", date(2028, 11, 14)),
     # Ruby
     LambdaRuntimeLifecycle("ruby2.5", date(2021, 7, 30)),
     LambdaRuntimeLifecycle("ruby2.7", date(2023, 12, 7)),
     LambdaRuntimeLifecycle("ruby3.2", date(2026, 3, 31)),
     LambdaRuntimeLifecycle("ruby3.3", date(2027, 3, 31)),
+    LambdaRuntimeLifecycle("ruby3.4", date(2028, 3, 31)),
+    LambdaRuntimeLifecycle("ruby4.0", date(2029, 3, 31)),
     # Go and OS-only
     LambdaRuntimeLifecycle("go1.x", date(2024, 1, 8)),
     LambdaRuntimeLifecycle("provided", date(2024, 1, 8)),
     LambdaRuntimeLifecycle("provided.al2", date(2026, 7, 31)),
+    LambdaRuntimeLifecycle("provided.al2023", date(2029, 6, 30)),
 )
 
 # Amazon RDS for MySQL and RDS for PostgreSQL major version support dates.

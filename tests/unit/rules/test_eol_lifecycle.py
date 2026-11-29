@@ -22,6 +22,52 @@ def test_lambda_runtime_table_matches_published_dates() -> None:
     assert dates["python3.11"] == date(2027, 6, 30)
 
 
+# Every runtime identifier in the AWS supported runtimes table, as of November
+# 2026: https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtimes.html
+AWS_SUPPORTED_LAMBDA_RUNTIMES = {
+    "nodejs22.x",
+    "nodejs24.x",
+    "nodejs26.x",
+    "python3.11",
+    "python3.12",
+    "python3.13",
+    "python3.14",
+    "python3.15",
+    "java8.al2",
+    "java11",
+    "java17",
+    "java8.al2023",
+    "java11.al2023",
+    "java17.al2023",
+    "java21",
+    "java25",
+    "dotnet10",
+    "ruby3.3",
+    "ruby3.4",
+    "ruby4.0",
+    "provided.al2023",
+}
+
+
+def test_lambda_runtime_table_covers_supported_runtimes() -> None:
+    # Arrange
+    runtimes = {row.runtime for row in LAMBDA_RUNTIME_LIFECYCLE}
+
+    # Act
+    missing = AWS_SUPPORTED_LAMBDA_RUNTIMES - runtimes
+
+    # Assert: a missing runtime would never be flagged.
+    assert missing == set()
+
+
+def test_lambda_runtime_table_matches_forecast_dates() -> None:
+    dates = {row.runtime: row.deprecation_date for row in LAMBDA_RUNTIME_LIFECYCLE}
+    assert dates["java21"] == date(2029, 6, 30)
+    assert dates["provided.al2023"] == date(2029, 6, 30)
+    assert dates["dotnet10"] == date(2028, 11, 14)
+    assert dates["ruby3.4"] == date(2028, 3, 31)
+
+
 def test_rds_engine_table_is_well_formed() -> None:
     keys = [(row.engine, row.major_version) for row in RDS_ENGINE_LIFECYCLE]
     assert len(keys) == len(set(keys))

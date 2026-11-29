@@ -188,6 +188,11 @@ account:
   policies grant `iam:*`, `sts:*`, or `organizations:*` on resource `*`, or
   attach the AWS managed `IAMFullAccess` policy.
 
+`false` means that this analysis did not prove the grant. It is not proof that
+the principal lacks the privilege: the job also writes `false` when the grant
+comes from a statement it does not evaluate, as described in the following
+list.
+
 A user also holds the policies of the groups it belongs to. Each run sets
 `privileges_checked_at` to its update tag.
 
@@ -218,6 +223,20 @@ policies grant, before those other limits apply. Use
 `HAS_PERMISSIONS_BOUNDARY` to find principals whose boundary may lower what they
 can do. The job does not evaluate the account root user (`AWSRootPrincipal`),
 so its flags stay unset.
+
+When the sync can't read the document of a boundary policy, it still loads the
+policy and the `HAS_PERMISSIONS_BOUNDARY` edge. For a customer managed policy,
+it removes the statements that earlier syncs loaded, so the policy has no
+`STATEMENT` edges. For an AWS managed policy, it keeps the earlier statements,
+because every account shares that policy node.
+
+The IAM sync reads permissions boundaries from
+`iam:GetAccountAuthorizationDetails`, because `ListUsers` and `ListRoles` don't
+return them. When the sync can't call that API, it falls back to per-principal
+calls and loads no boundary: every principal in the account then has a null
+`permissions_boundary_arn` and no `HAS_PERMISSIONS_BOUNDARY` edge. In that case
+a missing edge means that the boundary is unknown, not that the principal has
+no boundary, so the following query can under-report bounded principals.
 
 ```cypher
 MATCH (a:AWSAccount)-[:RESOURCE]->(p:AWSPrincipal)

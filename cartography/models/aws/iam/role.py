@@ -63,13 +63,13 @@ class AWSRoleNodeProperties(CartographyNodeProperties):
         "is_admin",
         set_by_analysis=True,
         extra_index=True,
-        description="True when the identity-based policies of the IAM role grant `*` on every resource with no condition, or attach the AWS managed `AdministratorAccess` policy, and no unconditional `Deny` takes part of it away. False otherwise. Statements with `NotAction`, `NotResource`, or a `Condition` never set it. Permissions boundaries and service control policies are not evaluated. Set by the `aws_iam_principal_privileges` analysis job.",
+        description="True when the identity-based policies of the IAM role grant `*` on every resource with no condition, or attach the AWS managed `AdministratorAccess` policy, and no unconditional `Deny` takes part of it away. False means that the analysis did not prove the grant, not that the IAM role lacks it. Statements with `NotAction`, `NotResource`, or a `Condition` never set it. Permissions boundaries and service control policies are not evaluated. Set by the `aws_iam_principal_privileges` analysis job.",
     )
     has_high_privileges: PropertyRef = PropertyRef(
         "has_high_privileges",
         set_by_analysis=True,
         extra_index=True,
-        description="True when `is_admin` is true, or when the identity-based policies of the IAM role grant `iam:*`, `sts:*`, or `organizations:*` on every resource with no condition (or attach `IAMFullAccess`), and no unconditional `Deny` on that service applies. Uses the same limits as `is_admin`. Set by the `aws_iam_principal_privileges` analysis job.",
+        description="True when `is_admin` is true, or when the identity-based policies of the IAM role grant `iam:*`, `sts:*`, or `organizations:*` on every resource with no condition (or attach `IAMFullAccess`), and no unconditional `Deny` on that service applies. False means that the analysis did not prove the grant, not that the IAM role lacks it. Uses the same limits as `is_admin`. Set by the `aws_iam_principal_privileges` analysis job.",
     )
     privileges_checked_at: PropertyRef = PropertyRef(
         "privileges_checked_at",

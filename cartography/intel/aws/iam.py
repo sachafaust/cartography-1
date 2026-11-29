@@ -1562,6 +1562,17 @@ def load_policy_data(
     )
 
 
+def _is_aws_managed_policy_arn(policy_arn: str) -> bool:
+    """
+    Return whether the ARN names an AWS managed policy, in any partition.
+
+    AWS managed policies use `aws` in place of the account ID, as in
+    `arn:aws:iam::aws:policy/AdministratorAccess`.
+    """
+    parts = policy_arn.split(":")
+    return len(parts) > 4 and parts[4] == "aws"
+
+
 @timeit
 def sync_permissions_boundary_policies(
     neo4j_session: neo4j.Session,
@@ -1574,6 +1585,12 @@ def sync_permissions_boundary_policies(
     A boundary sets the maximum permissions of a principal and grants none, so the
     policy is loaded with no POLICY edge. The principal links to it through
     HAS_PERMISSIONS_BOUNDARY instead, which the user and role schemas declare.
+
+    When the document of a customer managed boundary cannot be read, its statements
+    from earlier syncs are removed, so the graph does not show a document that may
+    no longer be current. The statements of an AWS managed boundary are kept: AWS
+    managed policies are shared by every account, and a read failure in this
+    account says nothing about the document that another account loaded.
     """
     if not boundary_policies:
         return
@@ -1603,6 +1620,15 @@ def sync_permissions_boundary_policies(
         },
         aws_update_tag,
     )
+    for arn, statements in boundary_policies.items():
+        if statements is not None or _is_aws_managed_policy_arn(arn):
+            continue
+        # No statement was loaded for this policy in this run, so the cleanup
+        # removes every statement that an earlier sync loaded for it.
+        GraphJob.from_node_schema(
+            AWSPolicyStatementSchema(),
+            {"UPDATE_TAG": aws_update_tag, "POLICY_ID": arn},
+        ).run(neo4j_session)
 
 
 @timeit
