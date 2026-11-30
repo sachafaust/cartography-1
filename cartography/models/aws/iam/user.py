@@ -60,7 +60,7 @@ class AWSUserNodeProperties(CartographyNodeProperties):
 
     permissions_boundary_arn: PropertyRef = PropertyRef(
         "permissions_boundary_arn",
-        description="ARN of the managed policy set as the permissions boundary of the IAM user, or null when the user has no boundary. Cartography reads it from `GetAccountAuthorizationDetails`, so it stays null when the sync cannot call that API.",
+        description="ARN of the managed policy set as the permissions boundary of the IAM user, or null when the user has no boundary. Cartography reads it from `GetAccountAuthorizationDetails`. When the sync can't call that API, it keeps the value that an earlier sync loaded.",
     )
     permissions_boundary_type: PropertyRef = PropertyRef(
         "permissions_boundary_type",
@@ -70,13 +70,11 @@ class AWSUserNodeProperties(CartographyNodeProperties):
     is_admin: PropertyRef = PropertyRef(
         "is_admin",
         set_by_analysis=True,
-        extra_index=True,
         description="True when the identity-based policies of the IAM user or of its groups grant `*` on every resource with no condition, or attach the AWS managed `AdministratorAccess` policy, and no unconditional `Deny` takes part of it away. False means that the analysis did not prove the grant, not that the IAM user lacks it. Statements with `NotAction`, `NotResource`, or a `Condition` never set it. Permissions boundaries and service control policies are not evaluated. Set by the `aws_iam_principal_privileges` analysis job.",
     )
     has_high_privileges: PropertyRef = PropertyRef(
         "has_high_privileges",
         set_by_analysis=True,
-        extra_index=True,
         description="True when `is_admin` is true, or when the identity-based policies of the IAM user or of its groups grant `iam:*`, `sts:*`, or `organizations:*` on every resource with no condition (or attach `IAMFullAccess`), and no unconditional `Deny` on that service applies. False means that the analysis did not prove the grant, not that the IAM user lacks it. Uses the same limits as `is_admin`. Set by the `aws_iam_principal_privileges` analysis job.",
     )
     privileges_checked_at: PropertyRef = PropertyRef(

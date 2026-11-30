@@ -96,6 +96,14 @@ def _sync(neo4j_session, details, update_tag, users, roles):
         "get_role_list_data": roles,
         "get_user_access_keys_data": {},
         "get_mfa_devices": [],
+        # Per-principal getters, used only when `details` is None.
+        "get_group_memberships": {},
+        "get_user_policy_data": {},
+        "get_user_managed_policy_data": {},
+        "get_group_policy_data": {},
+        "get_group_managed_policy_data": {},
+        "get_role_policy_data": {},
+        "get_role_managed_policy_data": {},
     }
     with ExitStack() as stack:
         for name, value in getters.items():
@@ -234,14 +242,11 @@ def _statement_ids(neo4j_session):
     )
 
 
-def test_sync_iam_removes_statements_of_unreadable_customer_boundary(
+def test_sync_iam_keeps_statements_of_unreadable_customer_boundary(
     neo4j_session, clean_graph
 ):
     # Arrange: a first sync reads the customer managed boundary document.
     _sync(neo4j_session, _details(True), TEST_UPDATE_TAG, USERS, ROLES)
-    assert _statement_ids(neo4j_session) == {
-        (BOUNDARY_ARN, f"{BOUNDARY_ARN}/statement/1")
-    }
 
     # Act: a later sync cannot read the document.
     later_tag = TEST_UPDATE_TAG + 1
@@ -250,42 +255,93 @@ def test_sync_iam_removes_statements_of_unreadable_customer_boundary(
     )
     _sync(neo4j_session, details, later_tag, USERS, ROLES)
 
-    # Assert: the edges remain, and the statements from the first sync are gone.
+    # Assert: the edges remain, and the last-known-good statements are kept.
     assert _boundary_rels(neo4j_session) == {
         (USER_ARN, BOUNDARY_ARN),
         (ROLE_ARN, BOUNDARY_ARN),
     }
-    assert _statement_ids(neo4j_session) == set()
-    assert check_nodes(neo4j_session, "AWSPolicyStatement", ["id"]) == set()
+    assert _statement_ids(neo4j_session) == {
+        (BOUNDARY_ARN, f"{BOUNDARY_ARN}/statement/1")
+    }
 
 
-def test_sync_iam_keeps_statements_of_unreadable_aws_managed_boundary(
-    neo4j_session, clean_graph
+@pytest.mark.parametrize(
+    "boundary_arn",
+    [BOUNDARY_ARN, "arn:aws:iam::aws:policy/PowerUserAccess"],
+)
+def test_sync_iam_replaces_statements_of_readable_boundary(
+    neo4j_session, clean_graph, boundary_arn
 ):
-    # Arrange: a first sync reads an AWS managed boundary document.
-    aws_boundary_arn = "arn:aws:iam::aws:policy/PowerUserAccess"
-    aws_boundary = {
+    # Arrange: a first sync reads a boundary document with two statements.
+    boundary = {
         "PermissionsBoundaryType": "Policy",
-        "PermissionsBoundaryArn": aws_boundary_arn,
+        "PermissionsBoundaryArn": boundary_arn,
     }
     details = _details(True)._replace(
-        user_permissions_boundaries={USER_ARN: aws_boundary},
-        role_permissions_boundaries={ROLE_ARN: aws_boundary},
-        permissions_boundary_policies={aws_boundary_arn: BOUNDARY_STATEMENTS},
+        user_permissions_boundaries={USER_ARN: boundary},
+        role_permissions_boundaries={ROLE_ARN: boundary},
+        permissions_boundary_policies={
+            boundary_arn: [
+                *BOUNDARY_STATEMENTS,
+                {"Effect": "Allow", "Action": "ec2:*", "Resource": "*"},
+            ]
+        },
     )
     _sync(neo4j_session, details, TEST_UPDATE_TAG, USERS, ROLES)
+    assert _statement_ids(neo4j_session) == {
+        (boundary_arn, f"{boundary_arn}/statement/1"),
+        (boundary_arn, f"{boundary_arn}/statement/2"),
+    }
 
-    # Act: a later sync in this account cannot read the shared document.
+    # Act: the document loses its second statement, and a later sync reads it.
     later_tag = TEST_UPDATE_TAG + 1
     _sync(
         neo4j_session,
-        details._replace(permissions_boundary_policies={aws_boundary_arn: None}),
+        details._replace(
+            permissions_boundary_policies={boundary_arn: BOUNDARY_STATEMENTS}
+        ),
         later_tag,
         USERS,
         ROLES,
     )
 
-    # Assert: the shared statements that the first sync loaded are kept.
+    # Assert: only the statement that is still in the document remains.
     assert _statement_ids(neo4j_session) == {
-        (aws_boundary_arn, f"{aws_boundary_arn}/statement/1")
+        (boundary_arn, f"{boundary_arn}/statement/1")
+    }
+    assert check_nodes(neo4j_session, "AWSPolicyStatement", ["id"]) == {
+        (f"{boundary_arn}/statement/1",)
+    }
+
+
+def test_sync_iam_keeps_boundaries_without_authorization_details(
+    neo4j_session, clean_graph
+):
+    # Arrange: a first sync reads the boundaries from the authorization snapshot.
+    _sync(neo4j_session, _details(True), TEST_UPDATE_TAG, USERS, ROLES)
+
+    # Act: a later sync cannot call GetAccountAuthorizationDetails.
+    later_tag = TEST_UPDATE_TAG + 1
+    _sync(neo4j_session, None, later_tag, USERS, ROLES)
+
+    # Assert: the last-known-good boundaries, edges, and statements are kept.
+    assert _boundary_rels(neo4j_session) == {
+        (USER_ARN, BOUNDARY_ARN),
+        (ROLE_ARN, BOUNDARY_ARN),
+    }
+    assert check_nodes(
+        neo4j_session,
+        "AWSRole",
+        ["arn", "permissions_boundary_arn", "permissions_boundary_type"],
+    ) == {
+        (ROLE_ARN, BOUNDARY_ARN, "Policy"),
+        (FREE_ROLE_ARN, None, None),
+    }
+    assert check_nodes(
+        neo4j_session,
+        "AWSUser",
+        ["arn", "permissions_boundary_arn", "permissions_boundary_type"],
+    ) == {(USER_ARN, BOUNDARY_ARN, "Policy")}
+    assert _statement_ids(neo4j_session) == {
+        (BOUNDARY_ARN, f"{BOUNDARY_ARN}/statement/1")
     }

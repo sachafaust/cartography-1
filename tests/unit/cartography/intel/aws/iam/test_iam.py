@@ -779,18 +779,3 @@ def test_transform_policy_statements_stores_empty_condition_as_empty_map_list():
 
     # The aws_iam_principal_privileges analysis job matches this stored form.
     assert statements[0]["Condition"] == "[{}]"
-
-
-@pytest.mark.parametrize(
-    "policy_arn, expected",
-    [
-        ("arn:aws:iam::aws:policy/AdministratorAccess", True),
-        ("arn:aws-us-gov:iam::aws:policy/PowerUserAccess", True),
-        ("arn:aws:iam::aws:policy/service-role/AWSLambdaRole", True),
-        (BOUNDARY_POLICY_ARN, False),
-        ("not-an-arn", False),
-    ],
-)
-def test_is_aws_managed_policy_arn(policy_arn, expected):
-    # Act and assert
-    assert iam._is_aws_managed_policy_arn(policy_arn) is expected

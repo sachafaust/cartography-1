@@ -782,10 +782,10 @@ def _with_permissions_boundaries(
     principals: list[dict[str, Any]], boundaries: dict[str, Any] | None
 ) -> list[dict[str, Any]]:
     """
-    Add the PermissionsBoundary from the authorization snapshot to each principal.
+    Add a PermissionsBoundary to each principal that has one in `boundaries`.
 
-    ListUsers and ListRoles never return PermissionsBoundary. Without the snapshot
-    (no iam:GetAccountAuthorizationDetails), the principals keep no boundary.
+    ListUsers and ListRoles never return PermissionsBoundary, so the boundaries come
+    from the authorization snapshot, or from the graph when the snapshot is missing.
     """
     if not boundaries:
         return principals
@@ -797,6 +797,42 @@ def _with_permissions_boundaries(
         )
         for principal in principals
     ]
+
+
+def _get_loaded_permissions_boundaries(
+    neo4j_session: neo4j.Session,
+    label: str,
+    current_aws_account_id: str,
+) -> dict[str, dict[str, Any]]:
+    """
+    Return the permissions boundaries that earlier syncs loaded for the principals
+    with `label` (`AWSUser` or `AWSRole`) in the account, keyed by principal ARN.
+
+    The sync reads boundaries only from GetAccountAuthorizationDetails. When it can't
+    call that API, the boundaries are unknown, so it reloads these last-known-good
+    values instead of erasing them. A principal that AWS deleted is not in ListUsers
+    or ListRoles, so its boundary is not carried forward.
+    """
+    query = f"""
+    MATCH (:AWSAccount{{id: $AWS_ID}})-[:RESOURCE]->(p:{label})
+    WHERE p.permissions_boundary_arn IS NOT NULL
+    RETURN
+        p.arn AS arn,
+        p.permissions_boundary_arn AS boundary_arn,
+        p.permissions_boundary_type AS boundary_type
+    """
+    results = neo4j_session.execute_read(
+        read_list_of_dicts_tx,
+        query,
+        AWS_ID=current_aws_account_id,
+    )
+    return {
+        r["arn"]: {
+            "PermissionsBoundaryArn": r["boundary_arn"],
+            "PermissionsBoundaryType": r["boundary_type"],
+        }
+        for r in results
+    }
 
 
 def transform_users(users: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1562,17 +1598,6 @@ def load_policy_data(
     )
 
 
-def _is_aws_managed_policy_arn(policy_arn: str) -> bool:
-    """
-    Return whether the ARN names an AWS managed policy, in any partition.
-
-    AWS managed policies use `aws` in place of the account ID, as in
-    `arn:aws:iam::aws:policy/AdministratorAccess`.
-    """
-    parts = policy_arn.split(":")
-    return len(parts) > 4 and parts[4] == "aws"
-
-
 @timeit
 def sync_permissions_boundary_policies(
     neo4j_session: neo4j.Session,
@@ -1586,11 +1611,11 @@ def sync_permissions_boundary_policies(
     policy is loaded with no POLICY edge. The principal links to it through
     HAS_PERMISSIONS_BOUNDARY instead, which the user and role schemas declare.
 
-    When the document of a customer managed boundary cannot be read, its statements
-    from earlier syncs are removed, so the graph does not show a document that may
-    no longer be current. The statements of an AWS managed boundary are kept: AWS
-    managed policies are shared by every account, and a read failure in this
-    account says nothing about the document that another account loaded.
+    A failed read keeps last-known-good data, and a successful read replaces it.
+    When the document of a boundary policy is read, its statements are loaded and
+    the statements that earlier syncs loaded for it, but that the document no
+    longer has, are removed. When the document cannot be read, the statements that
+    earlier syncs loaded for it are kept.
     """
     if not boundary_policies:
         return
@@ -1611,20 +1636,24 @@ def sync_permissions_boundary_policies(
         lastupdated=aws_update_tag,
     )
     # A boundary policy whose document could not be read has None statements.
+    readable = {
+        arn: statements
+        for arn, statements in boundary_policies.items()
+        if statements is not None
+    }
     _load_policy_statements(
         neo4j_session,
         {
             arn: _transform_policy_statements(statements, arn)
-            for arn, statements in boundary_policies.items()
-            if statements is not None
+            for arn, statements in readable.items()
         },
         aws_update_tag,
     )
-    for arn, statements in boundary_policies.items():
-        if statements is not None or _is_aws_managed_policy_arn(arn):
-            continue
-        # No statement was loaded for this policy in this run, so the cleanup
-        # removes every statement that an earlier sync loaded for it.
+    # A boundary policy has no RESOURCE edge to the account, so cleanup_iam() never
+    # reaches its statements. The document was read in this run, so any statement
+    # that this run did not load is no longer in it. This holds for AWS managed
+    # policies too: every account reads the same global document.
+    for arn in readable:
         GraphJob.from_node_schema(
             AWSPolicyStatementSchema(),
             {"UPDATE_TAG": aws_update_tag, "POLICY_ID": arn},
@@ -1649,7 +1678,9 @@ def sync_users(
             (
                 authorization_details.user_permissions_boundaries
                 if authorization_details
-                else None
+                else _get_loaded_permissions_boundaries(
+                    neo4j_session, "AWSUser", current_aws_account_id
+                )
             ),
         )
     )
@@ -2226,7 +2257,9 @@ def sync_roles(
             (
                 authorization_details.role_permissions_boundaries
                 if authorization_details
-                else None
+                else _get_loaded_permissions_boundaries(
+                    neo4j_session, "AWSRole", current_aws_account_id
+                )
             ),
         ),
     }

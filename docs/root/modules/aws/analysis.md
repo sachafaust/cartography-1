@@ -221,22 +221,36 @@ session policies, or resource policies. `false` therefore does not prove that a
 principal is not an administrator, and `true` describes what the identity-based
 policies grant, before those other limits apply. Use
 `HAS_PERMISSIONS_BOUNDARY` to find principals whose boundary may lower what they
-can do. The job does not evaluate the account root user (`AWSRootPrincipal`),
-so its flags stay unset.
+can do. The job evaluates only `AWSUser`, `AWSRole`, and `AWSGroup` nodes. It
+skips the account root principal (`AWSRootPrincipal`, the
+`arn:aws:iam::<account>:root` principal that trust policies name to trust the
+whole account), so that node carries no flags. Cartography does not model the
+account root user as an `AWSUser`, so the job does not flag it either.
 
-When the sync can't read the document of a boundary policy, it still loads the
-policy and the `HAS_PERMISSIONS_BOUNDARY` edge. For a customer managed policy,
-it removes the statements that earlier syncs loaded, so the policy has no
-`STATEMENT` edges. For an AWS managed policy, it keeps the earlier statements,
-because every account shares that policy node.
+For permissions boundaries, a failed read keeps last-known-good data, and a
+successful read replaces it:
 
-The IAM sync reads permissions boundaries from
-`iam:GetAccountAuthorizationDetails`, because `ListUsers` and `ListRoles` don't
-return them. When the sync can't call that API, it falls back to per-principal
-calls and loads no boundary: every principal in the account then has a null
-`permissions_boundary_arn` and no `HAS_PERMISSIONS_BOUNDARY` edge. In that case
-a missing edge means that the boundary is unknown, not that the principal has
-no boundary, so the following query can under-report bounded principals.
+- The IAM sync reads permissions boundaries from
+  `iam:GetAccountAuthorizationDetails`, because `ListUsers` and `ListRoles`
+  don't return them. When the sync can't call that API, it falls back to
+  per-principal calls and keeps the `permissions_boundary_arn`,
+  `permissions_boundary_type`, and `HAS_PERMISSIONS_BOUNDARY` edge that an
+  earlier sync loaded for each user and role that still exists. A boundary set
+  or removed since then shows only after a sync that can call the API, and a
+  principal that has never been synced with that API has no boundary edge.
+- When the sync reads the document of a boundary policy, it loads its
+  statements and removes the statements that earlier syncs loaded for it but
+  that the document no longer has. When the sync can't read the document, it
+  still loads the policy and the `HAS_PERMISSIONS_BOUNDARY` edge, and keeps the
+  statements that earlier syncs loaded.
+- The sync reads only the boundary policies that a user or role in the account
+  uses. When no principal uses a policy as its boundary anymore, the sync stops
+  reading it, so its statements stay as last loaded.
+
+A missing `HAS_PERMISSIONS_BOUNDARY` edge on a principal that no sync has read
+with `iam:GetAccountAuthorizationDetails` means that its boundary is unknown,
+not that it has none, so the following query can under-report bounded
+principals.
 
 ```cypher
 MATCH (a:AWSAccount)-[:RESOURCE]->(p:AWSPrincipal)

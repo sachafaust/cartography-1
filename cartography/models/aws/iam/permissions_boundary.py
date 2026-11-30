@@ -24,10 +24,10 @@ class AWSPrincipalToPermissionsBoundaryRel(CartographyRelSchema):
     principal can do must not count a boundary as a grant.
 
     Cartography reads boundaries from `GetAccountAuthorizationDetails`. When the
-    sync can't call that API, it loads no boundary, so a missing edge means that
-    the boundary is unknown, not that the principal has none. When the boundary
-    document can't be read, the edge and the policy still load. A customer managed
-    boundary then has no statements, and an AWS managed boundary keeps the
+    sync can't call that API, it keeps the edges and the `permissions_boundary_arn`
+    values that an earlier sync loaded, so a boundary set or removed since then
+    shows only after a sync that can call the API. When the boundary document
+    can't be read, the edge and the policy still load, and the policy keeps the
     statements that an earlier sync loaded.
     """
 
