@@ -232,12 +232,14 @@ successful read replaces it:
 
 - The IAM sync reads permissions boundaries from
   `iam:GetAccountAuthorizationDetails`, because `ListUsers` and `ListRoles`
-  don't return them. When the sync can't call that API, it falls back to
-  per-principal calls and keeps the `permissions_boundary_arn`,
+  don't return them. When that call is denied (`AccessDenied` or
+  `AccessDeniedException`), the sync falls back to per-principal calls and keeps the `permissions_boundary_arn`,
   `permissions_boundary_type`, and `HAS_PERMISSIONS_BOUNDARY` edge that an
   earlier sync loaded for each user and role that still exists. A boundary set
   or removed since then shows only after a sync that can call the API, and a
   principal that has never been synced with that API has no boundary edge.
+  Other errors from that call, such as throttling, are not a fallback case:
+  they fail the IAM sync.
 - When the sync reads the document of a boundary policy, it loads its
   statements and removes the statements that earlier syncs loaded for it but
   that the document no longer has. When the sync can't read the document, it

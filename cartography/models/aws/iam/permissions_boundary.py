@@ -23,8 +23,8 @@ class AWSPrincipalToPermissionsBoundaryRel(CartographyRelSchema):
     why the edge is not `POLICY`: queries that read `POLICY` to find what a
     principal can do must not count a boundary as a grant.
 
-    Cartography reads boundaries from `GetAccountAuthorizationDetails`. When the
-    sync can't call that API, it keeps the edges and the `permissions_boundary_arn`
+    Cartography reads boundaries from `GetAccountAuthorizationDetails`. When that
+    call is denied (`AccessDenied`), the sync keeps the edges and the `permissions_boundary_arn`
     values that an earlier sync loaded, so a boundary set or removed since then
     shows only after a sync that can call the API. When the boundary document
     can't be read, the edge and the policy still load, and the policy keeps the

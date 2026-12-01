@@ -52,7 +52,7 @@ class AWSRoleNodeProperties(CartographyNodeProperties):
 
     permissions_boundary_arn: PropertyRef = PropertyRef(
         "permissions_boundary_arn",
-        description="ARN of the managed policy set as the permissions boundary of the IAM role, or null when the role has no boundary. Cartography reads it from `GetAccountAuthorizationDetails`. When the sync can't call that API, it keeps the value that an earlier sync loaded.",
+        description="ARN of the managed policy set as the permissions boundary of the IAM role, or null when the role has no boundary. Cartography reads it from `GetAccountAuthorizationDetails`. When that call is denied (`AccessDenied`), the sync keeps the value that an earlier sync loaded.",
     )
     permissions_boundary_type: PropertyRef = PropertyRef(
         "permissions_boundary_type",
