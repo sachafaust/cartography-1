@@ -174,3 +174,90 @@ The checks read the graph, so they only see what the syncs loaded.
   account are kept, and new ones in the failed region are missing.
 - Application-layer forwarding, such as a proxy task that relays internet
   traffic to another service.
+
+## IAM administrator and high-privilege principals
+
+The `aws_iam_principal_privileges` analysis job runs once per account after the
+IAM sync. It sets two flags on every `AWSUser`, `AWSRole`, and `AWSGroup` in the
+account:
+
+- `is_admin` is `true` when the principal's identity-based policies grant `*`
+  (or `*:*`) on resource `*`, or attach the AWS managed `AdministratorAccess`
+  policy.
+- `has_high_privileges` is `true` when `is_admin` is `true`, or when the
+  policies grant `iam:*`, `sts:*`, or `organizations:*` on resource `*`, or
+  attach the AWS managed `IAMFullAccess` policy.
+
+`false` means that this analysis did not prove the grant. It is not proof that
+the principal lacks the privilege: the job also writes `false` when the grant
+comes from a statement it does not evaluate, as described in the following
+list.
+
+A user also holds the policies of the groups it belongs to. Each run sets
+`privileges_checked_at` to its update tag.
+
+The job sets a flag only when the graph proves the grant:
+
+- An `Allow` statement counts only when it has no `Condition`, no `NotAction`,
+  and no `NotResource`. Such statements can grant the same access, but the job
+  cannot prove that they do, so they leave the flag `false`.
+- An unconditional `Deny` on every resource cancels the scope that it touches.
+  A `Deny` of any action takes away full administrator access. A `Deny` of
+  `iam:*` or any `iam:` action takes away the `iam:*` scope. A `Deny` with
+  `NotAction` cancels every scope. A `Deny` with `NotResource` counts as a
+  `Deny` on every resource. A conditional `Deny` is ignored, because it may not
+  apply. An empty `Condition` block limits nothing, so a `Deny` that carries it
+  is unconditional.
+- An `Allow` statement counts only when the IAM sync of the same run loaded
+  it. The sync does not delete the old statements of a managed policy, so an
+  `Allow` from an earlier run may no longer be in the policy. A `Deny` counts
+  whatever run loaded it, so a `Deny` that left a managed policy can keep a
+  flag `false`.
+- Action names match without regard to case, as in IAM. The managed-policy
+  match uses the ARN suffix, so it works in every AWS partition.
+
+The job does not evaluate permissions boundaries, service control policies,
+session policies, or resource policies. `false` therefore does not prove that a
+principal is not an administrator, and `true` describes what the identity-based
+policies grant, before those other limits apply. Use
+`HAS_PERMISSIONS_BOUNDARY` to find principals whose boundary may lower what they
+can do. The job evaluates only `AWSUser`, `AWSRole`, and `AWSGroup` nodes. It
+skips the account root principal (`AWSRootPrincipal`, the
+`arn:aws:iam::<account>:root` principal that trust policies name to trust the
+whole account), so that node carries no flags. Cartography does not model the
+account root user as an `AWSUser`, so the job does not flag it either.
+
+For permissions boundaries, a failed read keeps last-known-good data, and a
+successful read replaces it:
+
+- The IAM sync reads permissions boundaries from
+  `iam:GetAccountAuthorizationDetails`, because `ListUsers` and `ListRoles`
+  don't return them. When that call is denied (`AccessDenied` or
+  `AccessDeniedException`), the sync falls back to per-principal calls and keeps the `permissions_boundary_arn`,
+  `permissions_boundary_type`, and `HAS_PERMISSIONS_BOUNDARY` edge that an
+  earlier sync loaded for each user and role that still exists. A boundary set
+  or removed since then shows only after a sync that can call the API, and a
+  principal that has never been synced with that API has no boundary edge.
+  Other errors from that call, such as throttling, are not a fallback case:
+  they fail the IAM sync.
+- When the sync reads the document of a boundary policy, it loads its
+  statements and removes the statements that earlier syncs loaded for it but
+  that the document no longer has. When the sync can't read the document, it
+  still loads the policy and the `HAS_PERMISSIONS_BOUNDARY` edge, and keeps the
+  statements that earlier syncs loaded.
+- The sync reads only the boundary policies that a user or role in the account
+  uses. When no principal uses a policy as its boundary anymore, the sync stops
+  reading it, so its statements stay as last loaded.
+
+A missing `HAS_PERMISSIONS_BOUNDARY` edge on a principal that no sync has read
+with `iam:GetAccountAuthorizationDetails` means that its boundary is unknown,
+not that it has none, so the following query can under-report bounded
+principals.
+
+```cypher
+MATCH (a:AWSAccount)-[:RESOURCE]->(p:AWSPrincipal)
+WHERE p.has_high_privileges = true
+OPTIONAL MATCH (p)-[:HAS_PERMISSIONS_BOUNDARY]->(boundary:AWSPolicy)
+RETURN a.id, p.arn, p.is_admin, boundary.arn
+ORDER BY a.id, p.arn
+```
