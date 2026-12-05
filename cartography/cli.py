@@ -77,7 +77,9 @@ PANEL_CLOUDFLARE = "Cloudflare Options"
 PANEL_TAILSCALE = "Tailscale Options"
 PANEL_OPENAI = "OpenAI Options"
 PANEL_ANTHROPIC = "Anthropic Options"
+PANEL_FIREWORKS = "Fireworks AI Options"
 PANEL_PYLON = "Pylon Options"
+PANEL_BASETEN = "Baseten Options"
 PANEL_AIRBYTE = "Airbyte Options"
 PANEL_LANGSMITH = "LangSmith Options"
 PANEL_DATABRICKS = "Databricks Options"
@@ -86,6 +88,7 @@ PANEL_DOCKER_SCOUT = "Docker Scout Options"
 PANEL_TRIVY = "Trivy Options"
 PANEL_SYFT = "Syft Options"
 PANEL_AIBOM = "AIBOM Options"
+PANEL_TRUFFLEHOG = "TruffleHog Options"
 PANEL_ZIZMOR = "Zizmor Options"
 PANEL_ONEPASSWORD = "1Password Options"
 PANEL_UBUNTU = "Ubuntu Security Options"
@@ -159,7 +162,9 @@ MODULE_PANELS = {
     "tailscale": PANEL_TAILSCALE,
     "openai": PANEL_OPENAI,
     "anthropic": PANEL_ANTHROPIC,
+    "fireworks": PANEL_FIREWORKS,
     "pylon": PANEL_PYLON,
+    "baseten": PANEL_BASETEN,
     "airbyte": PANEL_AIRBYTE,
     "langsmith": PANEL_LANGSMITH,
     "databricks": PANEL_DATABRICKS,
@@ -168,6 +173,7 @@ MODULE_PANELS = {
     "trivy": PANEL_TRIVY,
     "syft": PANEL_SYFT,
     "aibom": PANEL_AIBOM,
+    "trufflehog": PANEL_TRUFFLEHOG,
     "zizmor": PANEL_ZIZMOR,
     "onepassword": PANEL_ONEPASSWORD,
     "ubuntu": PANEL_UBUNTU,
@@ -1487,7 +1493,7 @@ class CLI:
                     "--cve-metadata-src",
                     help=(
                         "CVE metadata sources to enable. Valid values: nvd, epss, kev, "
-                        "vulnrichment. All enabled by default."
+                        "vulnrichment, euvd. All enabled by default."
                     ),
                     rich_help_panel=PANEL_CVE_METADATA,
                     hidden=PANEL_CVE_METADATA not in visible_panels,
@@ -2053,6 +2059,27 @@ class CLI:
                 ),
             ] = None,
             # =================================================================
+            # Fireworks AI Options
+            # =================================================================
+            fireworks_apikey_env_var: Annotated[
+                str | None,
+                typer.Option(
+                    "--fireworks-apikey-env-var",
+                    help="Environment variable name containing a Fireworks AI API key. Use a key owned by an admin user or service account to read every API key.",
+                    rich_help_panel=PANEL_FIREWORKS,
+                    hidden=PANEL_FIREWORKS not in visible_panels,
+                ),
+            ] = None,
+            fireworks_account_id: Annotated[
+                str | None,
+                typer.Option(
+                    "--fireworks-account-id",
+                    help="Fireworks AI account ID to sync.",
+                    rich_help_panel=PANEL_FIREWORKS,
+                    hidden=PANEL_FIREWORKS not in visible_panels,
+                ),
+            ] = None,
+            # =================================================================
             # Pylon Options
             # =================================================================
             pylon_api_token_env_var: Annotated[
@@ -2077,6 +2104,27 @@ class CLI:
                     hidden=PANEL_PYLON not in visible_panels,
                 ),
             ] = None,
+            # =================================================================
+            # Baseten Options
+            # =================================================================
+            baseten_api_key_env_var: Annotated[
+                str | None,
+                typer.Option(
+                    "--baseten-api-key-env-var",
+                    help="Environment variable name containing a Baseten API key.",
+                    rich_help_panel=PANEL_BASETEN,
+                    hidden=PANEL_BASETEN not in visible_panels,
+                ),
+            ] = None,
+            baseten_skip_cleanup: Annotated[
+                bool,
+                typer.Option(
+                    "--baseten-skip-cleanup",
+                    help="Load Baseten data without removing stale nodes. Use when the API key can't see the full organization.",
+                    rich_help_panel=PANEL_BASETEN,
+                    hidden=PANEL_BASETEN not in visible_panels,
+                ),
+            ] = False,
             # =================================================================
             # Sentry Options
             # =================================================================
@@ -2597,6 +2645,18 @@ class CLI:
                 ),
             ] = None,
             # =================================================================
+            # TruffleHog Options
+            # =================================================================
+            trufflehog_source: Annotated[
+                str | None,
+                typer.Option(
+                    "--trufflehog-source",
+                    help="TruffleHog image scan results source. Accepts a local path, s3://bucket/prefix, gs://bucket/prefix, or azblob://account/container/prefix.",
+                    rich_help_panel=PANEL_TRUFFLEHOG,
+                    hidden=PANEL_TRUFFLEHOG not in visible_panels,
+                ),
+            ] = None,
+            # =================================================================
             # Zizmor Options
             # =================================================================
             zizmor_source: Annotated[
@@ -2950,6 +3010,20 @@ class CLI:
                         "Sweet Security API origin. Defaults to "
                         "https://eapi.sweet.security."
                     ),
+                    rich_help_panel=PANEL_SWEET,
+                    hidden=PANEL_SWEET not in visible_panels,
+                ),
+            ] = None,
+            sweet_min_score: Annotated[
+                float | None,
+                typer.Option(
+                    "--sweet-min-score",
+                    help=(
+                        "Lowest Sweet score, from 0 to 10, of the vulnerabilities to "
+                        "sync. Defaults to syncing every active vulnerability."
+                    ),
+                    min=0,
+                    max=10,
                     rich_help_panel=PANEL_SWEET,
                     hidden=PANEL_SWEET not in visible_panels,
                 ),
@@ -4054,6 +4128,15 @@ class CLI:
                 )
                 anthropic_apikey = os.environ.get(anthropic_apikey_env_var)
 
+            # Read Fireworks AI API key
+            fireworks_apikey = None
+            if fireworks_apikey_env_var:
+                logger.debug(
+                    "Reading Fireworks AI API key from environment variable %s",
+                    fireworks_apikey_env_var,
+                )
+                fireworks_apikey = os.environ.get(fireworks_apikey_env_var)
+
             # Read Pylon API token
             pylon_api_token = None
             if pylon_api_token_env_var:
@@ -4062,6 +4145,15 @@ class CLI:
                     pylon_api_token_env_var,
                 )
                 pylon_api_token = os.environ.get(pylon_api_token_env_var)
+
+            # Read Baseten API key
+            baseten_api_key = None
+            if baseten_api_key_env_var:
+                logger.debug(
+                    "Reading Baseten API key from environment variable %s",
+                    baseten_api_key_env_var,
+                )
+                baseten_api_key = os.environ.get(baseten_api_key_env_var)
 
             # Read Sentry token
             sentry_token = None
@@ -4610,8 +4702,12 @@ class CLI:
                 anthropic_organization_id=anthropic_organization_id,
                 anthropic_service_account_id=anthropic_service_account_id,
                 anthropic_workspace_id=anthropic_workspace_id,
+                fireworks_apikey=fireworks_apikey,
+                fireworks_account_id=fireworks_account_id,
                 pylon_api_token=pylon_api_token,
                 pylon_base_url=pylon_base_url,
+                baseten_api_key=baseten_api_key,
+                baseten_skip_cleanup=baseten_skip_cleanup,
                 sentry_token=sentry_token,
                 sentry_org=sentry_org,
                 sentry_host=sentry_host,
@@ -4669,12 +4765,14 @@ class CLI:
                 aibom_results_dir=aibom_results_dir,
                 aibom_s3_bucket=aibom_s3_bucket,
                 aibom_s3_prefix=aibom_s3_prefix,
+                trufflehog_source=trufflehog_source,
                 zizmor_source=zizmor_source,
                 onepassword_source=onepassword_source,
                 sweet_api_key=sweet_api_key,
                 sweet_api_secret=sweet_api_secret,
                 sweet_tenant_id=sweet_tenant_id,
                 sweet_api_url=sweet_api_url,
+                sweet_min_score=sweet_min_score,
                 ontology_users_source=ontology_users_source,
                 ontology_devices_source=ontology_devices_source,
                 scaleway_access_key=scaleway_access_key,

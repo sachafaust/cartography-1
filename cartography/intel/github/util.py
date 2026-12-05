@@ -651,17 +651,38 @@ def fetch_all_rest_api_pages(
                 f"GitHub REST API: Expected key '{result_key}' not found in response from {url}",
             )
 
-        # Parse Link header for pagination
         url = None
         link_header = response.headers.get("Link", "")
         if link_header:
             for link in link_header.split(","):
                 if 'rel="next"' in link:
-                    # Extract URL from <url>; rel="next"
-                    url = link.split(";")[0].strip().strip("<>")
+                    url = _next_page_url(
+                        base_url, link.split(";")[0].strip().strip("<>")
+                    )
                     break
 
     return results
+
+
+def _next_page_url(base_url: str, link: str) -> str:
+    """
+    Return the next page's URL under the configured REST base.
+
+    GitHub Enterprise Server writes pagination links with its own address. Behind
+    a reverse proxy that serves it under another host or path prefix, following
+    the link as given would bypass the proxy and send the token straight to the
+    server. Only the path after the server's API prefix and the query come from
+    the link.
+    """
+    base = base_url.rstrip("/")
+    if link.startswith(f"{base}/"):
+        return link
+    parts = urlsplit(link)
+    path = parts.path
+    if path.startswith("/api/v3/"):
+        path = path[len("/api/v3") :]
+    query = f"?{parts.query}" if parts.query else ""
+    return f"{base}{path}{query}"
 
 
 def parse_github_timestamp(value: str | None) -> datetime | None:
@@ -883,13 +904,20 @@ def get_file_content(
     :param path: The path to the file within the repository
     :param ref: The git reference (branch, tag, or commit SHA) to get the file from
     :param base_url: The base URL for the GitHub API
-    :return: The file content as a string, or None if retrieval fails
+    :return: The file content as a string, or None if the path is not a file or retrieval fails
     """
     endpoint = f"/repos/{owner}/{repo}/contents/{path}"
     params: dict[str, Any] = {"ref": ref}
 
     try:
-        response = call_github_rest_api(endpoint, token, base_url, params)
+        response: dict[str, Any] | list[Any] = call_github_rest_api(
+            endpoint, token, base_url, params
+        )
+
+        # The Contents API lists a directory's entries instead of returning a file.
+        if isinstance(response, list):
+            logger.debug("Path is a directory, not a file: %s/%s/%s", owner, repo, path)
+            return None
 
         # The content is base64 encoded
         if response.get("encoding") == "base64":
