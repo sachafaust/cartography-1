@@ -126,8 +126,6 @@ def test_typed_analysis_jobs_do_not_declare_conflicting_cleanup_guards():
 # Properties that both ingestion and an analysis job write on purpose.
 INGESTED_AND_ANALYZED_PROPERTIES = {
     ("AWSAccount", "foreign"),
-    ("AWSS3Bucket", "anonymous_access"),
-    ("AWSS3Bucket", "anonymous_actions"),
 }
 
 
@@ -302,7 +300,7 @@ def test_batched_statement_commits_pending_relationships_in_batches():
         [
             """
             MATCH (f:Finding)-[:AFFECTS]->(:ScannerPackage)<-[:DETECTED_AS]-(p:Package)
-            WITH f, p
+            WITH DISTINCT f, p
             WHERE NOT exists((f)-[:AFFECTS {lastupdated: $UPDATE_TAG}]->(p))
             WITH f, p LIMIT $SCAN_LIMIT_SIZE
             CALL (f, p) {

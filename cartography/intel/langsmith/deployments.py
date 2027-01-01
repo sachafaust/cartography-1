@@ -1,25 +1,21 @@
 import logging
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import neo4j
 
 from cartography.client.core.tx import load
-from cartography.intel.langsmith.util import cleanup_if_complete
+from cartography.intel.langsmith.util import agent_node_id
+from cartography.intel.langsmith.util import group_by_workspace
 from cartography.intel.langsmith.util import LangSmithClient
 from cartography.intel.langsmith.util import LangSmithFetchError
+from cartography.intel.langsmith.util import load_by_workspace
+from cartography.intel.langsmith.util import resolve_ls_user_id
+from cartography.intel.langsmith.util import without_credentials
 from cartography.models.langsmith.agent import LangSmithAgentSchema
 from cartography.models.langsmith.deployment import LangSmithDeploymentSchema
 from cartography.util import timeit
 
 logger = logging.getLogger(__name__)
-
-# Only a READY deployment is actually serving; the other states are provisioning,
-# unused, or being torn down, so probing them costs a timeout and returns nothing.
-# Note DEPLOYED is a *revision* status, not a deployment status.
-_SERVING_STATUS = "READY"
-# Assistant searches hit each deployment's own data plane, so they parallelise well.
-_MAX_ASSISTANT_WORKERS = 10
 
 
 @timeit
@@ -28,166 +24,57 @@ def sync(
     client: LangSmithClient,
     org_id: str,
     workspaces: list[dict[str, Any]],
+    user_lookup: dict[str, str],
     common_job_parameters: dict[str, Any],
-) -> tuple[list[dict[str, Any]], dict[str, str], bool]:
+) -> tuple[list[dict[str, Any]], set[str]]:
     """
-    Load deployments and any agents they serve.
+    Load deployments and the agents in the control plane's agent registry.
 
-    Returns the agent inventory, a deployment id -> workspace id mapping, and whether the
-    agent inventory is complete. Agents are cleaned up by the agent_auth sync, which also
-    loads them, so it must not clean up on an incomplete inventory.
+    Returns the agents, and the workspaces whose deployments and registry were both read
+    in full. The agent_auth sync tops up the agents and cleans them up, in those
+    workspaces only.
+
+    Agents come from the control plane only. A deployment's own data plane can also list
+    its assistants, but this module never calls it: the deployment runs code its authors
+    control, including custom auth and middleware that see every request header, so any
+    request there would hand them the organization token.
     """
-    raw: list[dict[str, Any]] = []
-    deployments_complete = True
+    deployments_by_workspace: dict[str, list[dict[str, Any]]] = {}
+    read_workspace_ids: set[str] = set()
     for workspace in workspaces:
+        workspace_id = workspace["id"]
         try:
-            raw.extend(get(client, org_id, workspace["id"]))
+            raw = get(client, org_id, workspace_id)
         except LangSmithFetchError as err:
             # deployments:read is commonly absent in some workspaces.
             logger.warning(
                 "Skipping LangSmith deployments for workspace %s: %s",
-                workspace["id"],
+                workspace_id,
                 err,
             )
-            deployments_complete = deployments_complete and err.not_found
+            deployments_by_workspace[workspace_id] = []
+            if err.not_found:
+                read_workspace_ids.add(workspace_id)
             continue
+        deployments_by_workspace[workspace_id] = transform_deployments(raw)
+        read_workspace_ids.add(workspace_id)
 
-    deployments = transform_deployments(raw)
-    agents = transform_agents(deployments, org_id)
-    assistants, assistants_complete = get_assistants(client, deployments, org_id)
-    agents = merge_assistants(agents, assistants)
-    load_deployments(
-        neo4j_session, agents, deployments, org_id, common_job_parameters["UPDATE_TAG"]
-    )
-    cleanup_if_complete(
+    deployments = [
+        deployment for rows in deployments_by_workspace.values() for deployment in rows
+    ]
+    registry_agents, registry_workspace_ids = get_agents(client, org_id, workspaces)
+    agents = transform_agents(deployments, registry_agents, org_id, user_lookup)
+    # Deployments must land before agents: every agent carries the ids of the deployments
+    # serving it, and that one-to-many RUNS edge can only match deployments that exist.
+    load_by_workspace(
         neo4j_session,
         LangSmithDeploymentSchema(),
-        deployments_complete,
+        deployments_by_workspace,
+        read_workspace_ids,
         common_job_parameters,
     )
-
-    workspace_by_deployment = {
-        deployment["id"]: deployment["tenant_id"] for deployment in deployments
-    }
-    return (
-        agents,
-        workspace_by_deployment,
-        deployments_complete and assistants_complete,
-    )
-
-
-@timeit
-def get_assistants(
-    client: LangSmithClient, deployments: list[dict[str, Any]], org_id: str
-) -> tuple[list[dict[str, Any]], bool]:
-    """
-    Enumerate the assistants served by each deployment.
-
-    A LangSmith agent id is an assistant id, and assistants are only listable on each
-    deployment's own data plane, one request per deployment. Deployments without a serving
-    URL, or not in a serving state, are skipped: they cannot answer, and a scaled-to-zero
-    or half-provisioned deployment costs a full timeout to discover that.
-
-    The remaining requests run concurrently, because they target independent hosts.
-    """
-    candidates = [
-        deployment
-        for deployment in deployments
-        if deployment.get("url") and deployment.get("status") == _SERVING_STATUS
-    ]
-    # A deployment that is not serving still exists and may still hold agents with live
-    # credentials. Its agents cannot be listed, so the inventory is incomplete and agent
-    # cleanup must wait until it serves again or is deleted.
-    skipped = len(deployments) - len(candidates)
-    if skipped:
-        logger.info(
-            "Skipping assistant search for %d deployment(s) that are not %s or have no "
-            "URL; agent cleanup will be skipped this run.",
-            skipped,
-            _SERVING_STATUS,
-        )
-    if not candidates:
-        return [], not skipped
-
-    worker_count = min(_MAX_ASSISTANT_WORKERS, len(candidates))
-    logger.info(
-        "Searching assistants across %d LangSmith deployment(s) with %d workers",
-        len(candidates),
-        worker_count,
-    )
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        results = list(
-            executor.map(
-                lambda deployment: _assistants_for(client, deployment, org_id),
-                candidates,
-            )
-        )
-    complete = not skipped and all(ok for _, ok in results)
-    if not complete:
-        logger.warning(
-            "Assistant discovery was incomplete for at least one deployment; agent "
-            "cleanup will be skipped so existing agents are not deleted.",
-        )
-    return [assistant for batch, _ in results for assistant in batch], complete
-
-
-def _assistants_for(
-    client: LangSmithClient, deployment: dict[str, Any], org_id: str
-) -> tuple[list[dict[str, Any]], bool]:
-    """Shape one deployment's assistants, and report whether the listing completed."""
-    assistants, complete = client.search_assistants(
-        deployment["url"], deployment["tenant_id"]
-    )
-    return [
-        {
-            "id": f"{org_id}|{assistant['assistant_id']}",
-            "assistant_id": assistant["assistant_id"],
-            "name": assistant.get("name"),
-            "graph_id": assistant.get("graph_id"),
-            "description": assistant.get("description"),
-            "version": assistant.get("version"),
-            "environment": None,
-            "deployment_ids": [deployment["id"]],
-            "created_at": assistant.get("created_at"),
-            "updated_at": assistant.get("updated_at"),
-        }
-        for assistant in assistants
-    ], complete
-
-
-def merge_assistants(
-    agents: list[dict[str, Any]], assistants: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    """
-    Combine agents named by a deployment's agent block with those found through assistant search.
-
-    LangGraph derives an assistant id from its graph, so two deployments running the same
-    graph expose the same assistant id. Serving deployments therefore accumulate into a
-    list rather than overwriting one another.
-    """
-    merged: dict[str, dict[str, Any]] = {}
-    for agent in agents:
-        record = dict(agent)
-        record.setdefault("deployment_ids", [])
-        merged[record["id"]] = record
-    for assistant in assistants:
-        existing = merged.get(assistant["id"])
-        if existing is None:
-            merged[assistant["id"]] = dict(assistant)
-            continue
-        deployment_ids = existing.get("deployment_ids") or []
-        for deployment_id in assistant.get("deployment_ids") or []:
-            if deployment_id not in deployment_ids:
-                deployment_ids.append(deployment_id)
-        existing.update(
-            {
-                k: v
-                for k, v in assistant.items()
-                if v is not None and k != "deployment_ids"
-            }
-        )
-        existing["deployment_ids"] = deployment_ids
-    return list(merged.values())
+    load_agents(neo4j_session, agents, workspaces, common_job_parameters["UPDATE_TAG"])
+    return agents, read_workspace_ids & registry_workspace_ids
 
 
 @timeit
@@ -203,6 +90,36 @@ def get(
     )
 
 
+@timeit
+def get_agents(
+    client: LangSmithClient, org_id: str, workspaces: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """
+    Read the agent registry in every workspace, and return the workspaces read in full.
+    """
+    agents: list[dict[str, Any]] = []
+    read_workspace_ids: set[str] = set()
+    for workspace in workspaces:
+        try:
+            rows = client.get_cursor_paginated(
+                "/api/v1/agents",
+                org_id=org_id,
+                tenant_id=workspace["id"],
+            )
+        except LangSmithFetchError as err:
+            logger.warning(
+                "Skipping LangSmith agents for workspace %s: %s",
+                workspace["id"],
+                err,
+            )
+            if err.not_found:
+                read_workspace_ids.add(workspace["id"])
+            continue
+        agents.extend({**row, "workspace_id": workspace["id"]} for row in rows)
+        read_workspace_ids.add(workspace["id"])
+    return agents, read_workspace_ids
+
+
 def transform_deployments(deployments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     Shape deployments for ingest.
@@ -214,6 +131,7 @@ def transform_deployments(deployments: list[dict[str, Any]]) -> list[dict[str, A
     transformed = []
     for deployment in deployments:
         agent = deployment.get("agent") or {}
+        source_config = deployment.get("source_config") or {}
         transformed.append(
             {
                 "id": deployment["id"],
@@ -221,8 +139,12 @@ def transform_deployments(deployments: list[dict[str, Any]]) -> list[dict[str, A
                 "name": deployment.get("name"),
                 "display_name": deployment.get("display_name"),
                 "status": deployment.get("status"),
-                "url": deployment.get("url"),
+                "url": without_credentials(deployment.get("url")),
                 "source": deployment.get("source"),
+                "repo_url": without_credentials(source_config.get("repo_url")),
+                "build_on_push": source_config.get("build_on_push"),
+                "custom_url": without_credentials(source_config.get("custom_url")),
+                "listener_id": source_config.get("listener_id"),
                 "image_version": deployment.get("image_version"),
                 "shareable": deployment.get("shareable"),
                 "route_through_gateway": deployment.get("route_through_gateway"),
@@ -249,55 +171,103 @@ def transform_deployments(deployments: list[dict[str, Any]]) -> list[dict[str, A
 
 
 def transform_agents(
-    deployments: list[dict[str, Any]], org_id: str
+    deployments: list[dict[str, Any]],
+    registry_agents: list[dict[str, Any]],
+    org_id: str,
+    user_lookup: dict[str, str],
 ) -> list[dict[str, Any]]:
     """
-    Derive the agent inventory from the deployments that serve them.
+    Merge the agent registry with the agents that deployments name.
 
-    Only deployments created with an explicit agent/environment binding carry an agent
-    block; for most deployments it is null, and their agents are found by listing the
-    deployment's assistants instead.
+    The registry carries each agent's owner and environments. An environment traces into a
+    tracing project, and so does the deployment serving it, so a shared project links the
+    two without reading every agent's runtime bindings, which costs one request per agent.
+    A deployment created with an explicit agent binding names its agent in an agent block,
+    which takes precedence: another agent can trace into the same project.
     """
-    agents: dict[str, dict[str, Any]] = {}
+    deployments_by_project: dict[str, list[str]] = {}
+    for deployment in deployments:
+        if deployment.get("tracer_session_id") and not deployment.get("agent_id"):
+            deployments_by_project.setdefault(
+                deployment["tracer_session_id"], []
+            ).append(deployment["id"])
+    agents: dict[tuple[str, str], dict[str, Any]] = {}
+    for agent in registry_agents:
+        environments = agent.get("environments") or []
+        agents[(agent["workspace_id"], agent["id"])] = {
+            "id": agent_node_id(org_id, agent["workspace_id"], agent["id"]),
+            "agent_id": agent["id"],
+            "workspace_id": agent["workspace_id"],
+            "name": agent.get("name"),
+            "agent_type": agent.get("agent_type"),
+            "source_type": agent.get("source_type"),
+            "environments": sorted(
+                {
+                    environment["environment"].lower()
+                    for environment in environments
+                    if environment.get("environment")
+                }
+            ),
+            "owner_ls_user_id": resolve_ls_user_id(
+                agent.get("owner_id") or _owner_email(agent), user_lookup
+            ),
+            "created_at": agent.get("created_at"),
+            "deployment_ids": sorted(
+                {
+                    deployment_id
+                    for environment in environments
+                    for deployment_id in deployments_by_project.get(
+                        environment.get("tracer_session_id") or "", []
+                    )
+                }
+            ),
+        }
     for deployment in deployments:
         agent_id = deployment.get("agent_id")
         if not agent_id:
             continue
         record = agents.setdefault(
-            agent_id,
+            (deployment["tenant_id"], agent_id),
             {
-                "id": f"{org_id}|{agent_id}",
-                "assistant_id": agent_id,
+                "id": agent_node_id(org_id, deployment["tenant_id"], agent_id),
+                "agent_id": agent_id,
+                "workspace_id": deployment["tenant_id"],
                 "name": deployment.get("display_name") or deployment.get("name"),
-                "environment": deployment.get("agent_environment"),
+                "environments": [],
                 "deployment_ids": [],
             },
         )
-        record["deployment_ids"].append(deployment["id"])
+        if deployment["id"] not in record["deployment_ids"]:
+            record["deployment_ids"].append(deployment["id"])
+        environment = (deployment.get("agent_environment") or "").lower()
+        if environment and environment not in record["environments"]:
+            record["environments"] = sorted([*record["environments"], environment])
     return list(agents.values())
 
 
+def _owner_email(agent: dict[str, Any]) -> str | None:
+    """
+    Return the agent's owner when it is an email address.
+
+    The registry reports the owner's display name, or their email when they have no name.
+    A display name can match another user's username, which would link the wrong user.
+    """
+    owner = agent.get("owner") or ""
+    return owner if "@" in owner else None
+
+
 @timeit
-def load_deployments(
+def load_agents(
     neo4j_session: neo4j.Session,
     agents: list[dict[str, Any]],
-    deployments: list[dict[str, Any]],
-    org_id: str,
+    workspaces: list[dict[str, Any]],
     update_tag: int,
 ) -> None:
-    # Deployments must land before agents: every agent carries the ids of the deployments
-    # serving it, and that one-to-many RUNS edge can only match deployments that exist.
-    load(
-        neo4j_session,
-        LangSmithDeploymentSchema(),
-        deployments,
-        lastupdated=update_tag,
-        ORG_ID=org_id,
-    )
-    load(
-        neo4j_session,
-        LangSmithAgentSchema(),
-        agents,
-        lastupdated=update_tag,
-        ORG_ID=org_id,
-    )
+    for workspace_id, rows in group_by_workspace(agents, workspaces).items():
+        load(
+            neo4j_session,
+            LangSmithAgentSchema(),
+            rows,
+            lastupdated=update_tag,
+            WORKSPACE_ID=workspace_id,
+        )

@@ -300,6 +300,34 @@ from cartography.rules.data.rules.kubernetes_storage_security import (
 from cartography.rules.data.rules.kubernetes_storage_security import (
     kubernetes_internet_exposed_containers_with_writable_persistent_storage,
 )
+from cartography.rules.data.rules.langsmith_security import (
+    langsmith_api_key_never_expires,
+)
+from cartography.rules.data.rules.langsmith_security import langsmith_api_key_unused
+from cartography.rules.data.rules.langsmith_security import (
+    langsmith_bulk_export_static_credentials,
+)
+from cartography.rules.data.rules.langsmith_security import (
+    langsmith_deployment_static_cloud_credentials,
+)
+from cartography.rules.data.rules.langsmith_security import (
+    langsmith_disabled_member_credentials,
+)
+from cartography.rules.data.rules.langsmith_security import (
+    langsmith_key_lifetime_uncapped,
+)
+from cartography.rules.data.rules.langsmith_security import (
+    langsmith_oauth_client_insecure_redirect,
+)
+from cartography.rules.data.rules.langsmith_security import langsmith_public_share
+from cartography.rules.data.rules.langsmith_security import (
+    langsmith_shareable_deployment,
+)
+from cartography.rules.data.rules.langsmith_security import (
+    langsmith_sso_default_role_can_deploy,
+)
+from cartography.rules.data.rules.langsmith_security import langsmith_sso_not_enforced
+from cartography.rules.data.rules.langsmith_security import langsmith_webhook_plaintext
 from cartography.rules.data.rules.malicious_npm_dependencies_shai_hulud import (
     malicious_npm_dependencies_shai_hulud,
 )
@@ -365,6 +393,7 @@ from cartography.rules.data.rules.pylon_admin_service_accounts import (
 from cartography.rules.data.rules.security_monitoring_gaps import (
     aws_security_hub_configuration_gaps,
 )
+from cartography.rules.data.rules.sentry_security import sentry_data_scrubbing_disabled
 from cartography.rules.data.rules.serverless_workload_exposed import (
     serverless_workload_exposed,
 )
@@ -399,6 +428,15 @@ from cartography.rules.data.rules.unpinned_github_actions import unpinned_github
 from cartography.rules.data.rules.workload_identity_admin_capabilities import (
     workload_identity_admin_capabilities,
 )
+from cartography.rules.data.rules.zizmor_github_actions import (
+    github_actions_code_injection,
+)
+from cartography.rules.data.rules.zizmor_github_actions import (
+    github_actions_compromised_actions,
+)
+from cartography.rules.data.rules.zizmor_github_actions import (
+    github_actions_privileged_untrusted_triggers,
+)
 from cartography.rules.data.rules.zoom_security_review import zoom_security_review
 
 # Rule registry - all available rules
@@ -413,10 +451,24 @@ RULES = {
     github_default_branch_protection.id: github_default_branch_protection,
     github_codeowners_coverage.id: github_codeowners_coverage,
     github_personal_access_token_hygiene.id: github_personal_access_token_hygiene,
+    # Sentry Rules
+    sentry_data_scrubbing_disabled.id: sentry_data_scrubbing_disabled,
     # Databricks Rules
     databricks_pat_never_expires.id: databricks_pat_never_expires,
     databricks_ip_access_list_allows_all.id: databricks_ip_access_list_allows_all,
     databricks_public_delta_sharing_recipient.id: databricks_public_delta_sharing_recipient,
+    langsmith_api_key_never_expires.id: langsmith_api_key_never_expires,
+    langsmith_bulk_export_static_credentials.id: langsmith_bulk_export_static_credentials,
+    langsmith_api_key_unused.id: langsmith_api_key_unused,
+    langsmith_key_lifetime_uncapped.id: langsmith_key_lifetime_uncapped,
+    langsmith_sso_not_enforced.id: langsmith_sso_not_enforced,
+    langsmith_sso_default_role_can_deploy.id: langsmith_sso_default_role_can_deploy,
+    langsmith_public_share.id: langsmith_public_share,
+    langsmith_shareable_deployment.id: langsmith_shareable_deployment,
+    langsmith_deployment_static_cloud_credentials.id: langsmith_deployment_static_cloud_credentials,
+    langsmith_webhook_plaintext.id: langsmith_webhook_plaintext,
+    langsmith_oauth_client_insecure_redirect.id: langsmith_oauth_client_insecure_redirect,
+    langsmith_disabled_member_credentials.id: langsmith_disabled_member_credentials,
     # CIS AWS IAM Rules (Section 2)
     aws_root_user_access_keys.id: aws_root_user_access_keys,
     aws_root_user_mfa_disabled.id: aws_root_user_mfa_disabled,
@@ -443,7 +495,7 @@ RULES = {
     aws_ipv6_remote_administration_ports_open_to_internet.id: aws_ipv6_remote_administration_ports_open_to_internet,
     aws_default_security_group_restricts_traffic.id: aws_default_security_group_restricts_traffic,
     aws_ec2_instances_use_imdsv2.id: aws_ec2_instances_use_imdsv2,
-    # SubImage Coverage Rules
+    # Subimage Coverage Rules
     subimage_module_not_configured.id: subimage_module_not_configured,
     subimage_framework_disabled_module_enabled.id: subimage_framework_disabled_module_enabled,
     container_image_not_found.id: container_image_not_found,
@@ -485,6 +537,9 @@ RULES = {
     aws_security_hub_configuration_gaps.id: aws_security_hub_configuration_gaps,
     malicious_npm_dependencies_shai_hulud.id: malicious_npm_dependencies_shai_hulud,
     unpinned_github_actions.id: unpinned_github_actions,
+    github_actions_code_injection.id: github_actions_code_injection,
+    github_actions_privileged_untrusted_triggers.id: github_actions_privileged_untrusted_triggers,
+    github_actions_compromised_actions.id: github_actions_compromised_actions,
     # NIST AI RMF Rules
     ai_third_party_app_inventory.id: ai_third_party_app_inventory,
     ai_third_party_app_sensitive_scopes.id: ai_third_party_app_sensitive_scopes,

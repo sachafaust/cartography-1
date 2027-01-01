@@ -22,6 +22,11 @@ class KubernetesContainerNodeProperties(CartographyNodeProperties):
     name: PropertyRef = PropertyRef(
         "name", extra_index=True, description="Name of the container in kubernetes pod."
     )
+    container_type: PropertyRef = PropertyRef(
+        "container_type",
+        extra_index=True,
+        description="Where the pod spec declares the container: `app` (`containers`), `init` (`initContainers`), `sidecar` (an init container with `restartPolicy: Always`, which runs for the life of the pod), or `ephemeral` (`ephemeralContainers`, added to a running pod for debugging).",
+    )
     image: PropertyRef = PropertyRef(
         "image", extra_index=True, description="Docker image used in the container."
     )
@@ -153,6 +158,10 @@ class KubernetesContainerNodeProperties(CartographyNodeProperties):
     architecture_normalized: PropertyRef = PropertyRef(
         "architecture_normalized",
         description="Canonical CPU architecture derived from the scheduled node when available (e.g. `amd64`, `arm64`).",
+    )
+    os_normalized: PropertyRef = PropertyRef(
+        "os_normalized",
+        description="Operating system of the node that runs the pod (`linux` or `windows`). `null` when the node isn't synced. `RESOLVED_IMAGE` uses it with `architecture_normalized` to pick the platform image from a manifest list.",
     )
     exposed_internet: PropertyRef = PropertyRef(
         "exposed_internet",
@@ -350,6 +359,48 @@ class KubernetesContainerToGitHubContainerImageRel(CartographyRelSchema):
 
 
 @dataclass(frozen=True)
+class KubernetesContainerToAzureContainerRegistryImageRelProperties(
+    CartographyRelProperties
+):
+    lastupdated: PropertyRef = PropertyRef("lastupdated", set_in_kwargs=True)
+
+
+@dataclass(frozen=True)
+class KubernetesContainerToAzureContainerRegistryImageRel(CartographyRelSchema):
+    """Links a container to the image it runs, hosted in Azure Container Registry."""
+
+    target_node_label: str = "AzureContainerRegistryImage"
+    target_node_matcher: TargetNodeMatcher = make_target_node_matcher(
+        {"digest": PropertyRef("status_image_sha")}
+    )
+    direction: LinkDirection = LinkDirection.OUTWARD
+    rel_label: str = "HAS_IMAGE"
+    properties: KubernetesContainerToAzureContainerRegistryImageRelProperties = (
+        KubernetesContainerToAzureContainerRegistryImageRelProperties()
+    )
+
+
+@dataclass(frozen=True)
+class KubernetesContainerToOCIRegistryImageRelProperties(CartographyRelProperties):
+    lastupdated: PropertyRef = PropertyRef("lastupdated", set_in_kwargs=True)
+
+
+@dataclass(frozen=True)
+class KubernetesContainerToOCIRegistryImageRel(CartographyRelSchema):
+    """Links a container to the image it runs, hosted in an OCI Distribution registry."""
+
+    target_node_label: str = "OCIRegistryImage"
+    target_node_matcher: TargetNodeMatcher = make_target_node_matcher(
+        {"digest": PropertyRef("status_image_sha")}
+    )
+    direction: LinkDirection = LinkDirection.OUTWARD
+    rel_label: str = "HAS_IMAGE"
+    properties: KubernetesContainerToOCIRegistryImageRelProperties = (
+        KubernetesContainerToOCIRegistryImageRelProperties()
+    )
+
+
+@dataclass(frozen=True)
 class KubernetesContainerToPersistentVolumeClaimRelProperties(CartographyRelProperties):
     lastupdated: PropertyRef = PropertyRef("lastupdated", set_in_kwargs=True)
 
@@ -410,6 +461,8 @@ class KubernetesContainerSchema(CartographyNodeSchema):
             KubernetesContainerToGitLabContainerImageRel(),
             KubernetesContainerToGCPArtifactRegistryImageRel(),
             KubernetesContainerToGitHubContainerImageRel(),
+            KubernetesContainerToAzureContainerRegistryImageRel(),
+            KubernetesContainerToOCIRegistryImageRel(),
             KubernetesContainerToPersistentVolumeClaimRel(),
             KubernetesContainerToPersistentVolumeClaimDeviceRel(),
         ]

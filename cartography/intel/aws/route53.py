@@ -22,11 +22,14 @@ from cartography.util import timeit
 
 logger = logging.getLogger(__name__)
 
-# ELB DNS names live under AWS-owned domains, so a suffix match here cannot collide with a
-# customer zone. GovCloud ELBs use the commercial domain; only China has its own.
-_ELB_DNS_SUFFIXES = (
-    ".elb.amazonaws.com",
-    ".elb.amazonaws.com.cn",
+# ELB DNS names live under AWS-owned domains, so a match here cannot collide with a
+# customer zone. Classic and Application Load Balancers put the region before `elb`
+# (`name.REGION.elb.amazonaws.com`), and Network Load Balancers put it after
+# (`name.elb.REGION.amazonaws.com`). GovCloud ELBs use the commercial domain; only China
+# has its own.
+_AWS_REGION = r"[a-z]{2}(?:-[a-z]+)+-[0-9]+"
+_ELB_DNS_NAME = re.compile(
+    rf"[a-z0-9-]+\.(?:{_AWS_REGION}\.elb|elb\.{_AWS_REGION})\.amazonaws\.com(?:\.cn)?",
 )
 
 # Route53 returns every character outside a-z, 0-9, `-`, `_` and `.` as a `\ddd` octal escape,
@@ -52,6 +55,12 @@ def _create_dns_record_id(zoneid: str, name: str, record_type: str) -> str:
     return "/".join([zoneid, name, record_type])
 
 
+def account_scoped_name_server_id(account_id: str, hostname: str) -> str:
+    # AWS reuses delegation-set name servers across accounts, but scoped cleanup deletes a
+    # node when one of its accounts stops returning it, so each account holds its own node.
+    return f"{account_id}/{hostname}"
+
+
 def _normalize_dns_address(address: str) -> str:
     return address.rstrip(".")
 
@@ -70,24 +79,24 @@ def _normalize_dns_target(value: str) -> str:
     return value.lower()
 
 
-def _normalize_alias_target(value: str) -> str:
+def _normalize_record_target(value: str) -> str:
     """
-    Normalize an AliasTarget's DNSName, additionally removing the `dualstack.` prefix that
-    Route53 puts on alias targets pointing at an ELB: the ELB APIs return the same load
-    balancer's DNSName without it, so leaving it in place means the alias never matches.
+    Normalize a CNAME or ALIAS target, additionally removing the `dualstack.` prefix from
+    an ELB name: the ELB APIs return the same load balancer's DNSName without it, so
+    leaving it in place means the record never matches. Route53 puts the prefix on alias
+    targets, and an operator can write a CNAME to the same dualstack name.
 
-    The prefix is only an ELB artifact, hence the suffix check against the AWS-owned ELB
-    domains. An alias may also point at another record in the same hosted zone, and an ordinary
-    CNAME's value is zone data written by the operator; in both of those a leading `dualstack.`
-    belongs to a genuinely different hostname and stripping it would rewrite the target. A
-    hostname in an arbitrary zone can contain `.elb.` too, so only the suffix is conclusive.
+    The prefix is only an ELB artifact, hence the full match against the AWS-owned ELB
+    name layouts. An alias may also point at another record in the same hosted zone, and
+    a CNAME can point at any hostname; there a leading `dualstack.` belongs to a different
+    hostname and stripping it would rewrite the target.
     """
     normalized = _normalize_dns_target(value)
     if not normalized.startswith("dualstack."):
         return normalized
 
     without_dualstack = normalized.removeprefix("dualstack.")
-    if without_dualstack.endswith(_ELB_DNS_SUFFIXES):
+    if _ELB_DNS_NAME.fullmatch(without_dualstack):
         return without_dualstack
     return normalized
 
@@ -171,7 +180,7 @@ def _transform_record_set(
     if record_set["Type"] == "CNAME":
         if "AliasTarget" in record_set:
             # this is a weighted CNAME record
-            value = _normalize_alias_target(record_set["AliasTarget"]["DNSName"])
+            value = _normalize_record_target(record_set["AliasTarget"]["DNSName"])
             return {
                 "name": name,
                 "type": "CNAME",
@@ -181,7 +190,7 @@ def _transform_record_set(
             }
         else:
             # This is a normal CNAME record
-            value = _normalize_dns_target(record_set["ResourceRecords"][0]["Value"])
+            value = _normalize_record_target(record_set["ResourceRecords"][0]["Value"])
             return {
                 "name": name,
                 "type": "CNAME",
@@ -198,7 +207,7 @@ def _transform_record_set(
                 "name": name,
                 "type": "ALIAS",
                 "zoneid": zone_id,
-                "value": _normalize_alias_target(record_set["AliasTarget"]["DNSName"]),
+                "value": _normalize_record_target(record_set["AliasTarget"]["DNSName"]),
                 "id": _create_dns_record_id(zone_id, name, "ALIAS"),
             }
         else:
@@ -220,7 +229,7 @@ def _transform_record_set(
     elif record_set["Type"] == "AAAA":
         if "AliasTarget" in record_set:
             # AAAA alias records follow the same pattern as A aliases but map to IPv6 targets
-            value = _normalize_alias_target(record_set["AliasTarget"]["DNSName"])
+            value = _normalize_record_target(record_set["AliasTarget"]["DNSName"])
             return {
                 "name": name,
                 "type": "ALIAS",
@@ -291,6 +300,7 @@ def transform_zone(zone: dict[str, Any]) -> dict[str, Any]:
 
 def transform_all_dns_data(
     zones: list[tuple[dict[str, Any], list[dict[str, Any]]]],
+    current_aws_id: str,
 ) -> DnsData:
     """
     Transform all DNS data into flat lists for loading.
@@ -339,11 +349,17 @@ def transform_all_dns_data(
 
                 # Add zone name to NS records for loading
                 transformed_rs["zone_name"] = zone_name
+                transformed_rs["server_ids"] = [
+                    account_scoped_name_server_id(current_aws_id, server)
+                    for server in transformed_rs["servers"]
+                ]
                 all_ns_records.append(transformed_rs)
                 all_name_servers.extend(
                     [
-                        {"id": server, "zoneid": zone_id}
-                        for server in transformed_rs["servers"]
+                        {"id": server_id, "name": server, "zoneid": zone_id}
+                        for server_id, server in zip(
+                            transformed_rs["server_ids"], transformed_rs["servers"]
+                        )
                     ]
                 )
 
@@ -390,7 +406,7 @@ def load_dns_details(
     """
     Backward-compatible wrapper
     """
-    transformed_data = transform_all_dns_data(dns_details)
+    transformed_data = transform_all_dns_data(dns_details, current_aws_id)
     _load_dns_details_flat(
         neo4j_session,
         transformed_data.zones,
@@ -526,8 +542,11 @@ def link_sub_zones(
 
     A DNS zone B is a sub zone of A if:
     1. DNS zone A has an NS record that points to a nameserver
-    2. That nameserver is associated with DNS zone B
+    2. DNS zone B uses a nameserver with the same hostname
     3. The NS record's name matches the name of DNS zone B
+
+    Zone B can belong to another AWS account, which holds its own AWSNameServer node for
+    the hostname, so the query matches name servers by hostname rather than by node.
 
     We use matchlinks instead of a regular relationship because the hierarchy
     isn't known ahead of time.
@@ -535,11 +554,12 @@ def link_sub_zones(
     query = """
     MATCH (:AWSAccount{id: $AWS_ID})-[:RESOURCE]->(z:AWSDNSZone)
         <-[:MEMBER_OF_DNS_ZONE]-(record:DNSRecord{type:"NS"})
-        -[:DNS_POINTS_TO]->(ns:AWSNameServer)<-[:NAMESERVER]-(z2:AWSDNSZone)
+        -[:DNS_POINTS_TO]->(ns:AWSNameServer)
+    MATCH (ns2:AWSNameServer{name: ns.name})<-[:NAMESERVER]-(z2:AWSDNSZone)
         WHERE record.name = z2.name AND
         z2.name ENDS WITH '.' + z.name AND
         NOT z = z2
-    RETURN z.id as zone_id, z2.id as subzone_id
+    RETURN DISTINCT z.id as zone_id, z2.id as subzone_id
     """
     zone_to_subzone = neo4j_session.execute_read(
         read_list_of_dicts_tx, query, AWS_ID=current_aws_id
@@ -600,7 +620,7 @@ def sync(
     client = create_boto3_client(boto3_session, "route53")
     zones = get_zones(client)
 
-    transformed_data = transform_all_dns_data(zones)
+    transformed_data = transform_all_dns_data(zones, current_aws_account_id)
 
     _load_dns_details_flat(
         neo4j_session,

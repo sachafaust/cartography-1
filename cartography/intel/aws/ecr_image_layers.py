@@ -13,24 +13,25 @@ from collections.abc import Callable
 from typing import Any
 from typing import Optional
 
-import aioboto3
 import httpx
 import neo4j
+from aiobotocore.session import AioSession
 from botocore.exceptions import ClientError
 from types_aiobotocore_ecr import ECRClient
 
 from cartography.client.core.tx import load
-from cartography.intel.aws.util.botocore_config import create_aioboto3_client
+from cartography.intel.aws.util.botocore_config import create_aiobotocore_client
 from cartography.intel.container_arch import normalize_architecture
 from cartography.intel.container_image_layers import build_next_layer_rows
 from cartography.intel.container_image_layers import ContainerImageLayerGraphShape
+from cartography.intel.container_image_layers import EMPTY_LAYER_DIFF_ID
 from cartography.intel.container_image_layers import get_complete_layer_digests
 from cartography.intel.container_image_layers import partition_layer_fetches
 from cartography.intel.container_image_layers import refresh_layer_closures
 from cartography.intel.supply_chain import extract_container_parent_image
+from cartography.intel.supply_chain import extract_image_invocation_provenance
 from cartography.intel.supply_chain import extract_image_source_provenance
 from cartography.intel.supply_chain import extract_provenance_from_oci_config
-from cartography.intel.supply_chain import extract_workflow_path_from_ref
 from cartography.intel.supply_chain import label_provenance_is_current
 from cartography.intel.supply_chain import LABEL_PROVENANCE_VERSION
 from cartography.models.aws.ecr.image import ECRImageHasLayerRelSchema
@@ -56,10 +57,6 @@ ECR_LAYER_GRAPH = ContainerImageLayerGraphShape(
 class ECRLayerFetchTransientError(Exception):
     """Raised when a transient ECR/image-blob fetch failure should skip one image."""
 
-
-EMPTY_LAYER_DIFF_ID = (
-    "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef"
-)
 
 # Keep per-transaction memory low; each node record can carry large layer metadata.
 ECR_LAYER_BATCH_SIZE = 200
@@ -332,9 +329,13 @@ async def batch_get_manifest(
         )
     except ClientError as error:
         error_code = error.response.get("Error", {}).get("Code", "")
-        if error_code == "ImageNotFoundException":
+        # The image or its repository can be deleted after it was listed.
+        if error_code in {"ImageNotFoundException", "RepositoryNotFoundException"}:
             logger.warning(
-                "Image %s:%s not found while fetching manifest", repo, image_ref
+                "Image %s:%s not found while fetching manifest: %s",
+                repo,
+                image_ref,
+                error_code,
             )
             return {}, ""
         if error_code in {"AccessDenied", "AccessDeniedException"}:
@@ -402,6 +403,11 @@ async def get_blob_json_via_presigned(
             layerDigest=digest,
         )
     except ClientError as error:
+        if error.response.get("Error", {}).get("Code") == "RepositoryNotFoundException":
+            logger.warning(
+                "Repository %s was deleted before layer %s was read", repo, digest
+            )
+            return {}
         if _is_retryable_aws_client_error(error):
             logger.warning(
                 "Transient AWS error requesting blob download URL for layer %s in repo %s: %s",
@@ -540,32 +546,7 @@ async def _extract_provenance_from_attestation(
 
     result.update(extract_image_source_provenance(predicate))
 
-    # Prefer GitHub Actions env vars when present, otherwise fall back to the
-    # SLSA v1 builder URL.
-    invocation = predicate.get("invocation", {})
-    environment = invocation.get("environment", {})
-
-    if environment.get("github_repository"):
-        server_url = environment.get("github_server_url", "https://github.com").rstrip(
-            "/"
-        )
-        result["invocation_uri"] = f"{server_url}/{environment['github_repository']}"
-    if environment.get("github_workflow_ref"):
-        workflow_path = extract_workflow_path_from_ref(
-            environment["github_workflow_ref"]
-        )
-        if workflow_path:
-            result["invocation_workflow"] = workflow_path
-    if environment.get("github_run_number"):
-        result["invocation_run_number"] = environment["github_run_number"]
-
-    if "invocation_uri" not in result:
-        run_details = predicate.get("runDetails", {})
-        builder_id = run_details.get("builder", {}).get("id", "")
-        if "github.com" in builder_id and "/actions/runs/" in builder_id:
-            parts = builder_id.split("/actions/runs/")
-            if len(parts) == 2:
-                result["invocation_uri"] = parts[0]
+    result.update(extract_image_invocation_provenance(predicate))
 
     if not result:
         logger.debug(
@@ -1628,13 +1609,13 @@ def cleanup(
 @timeit
 def sync(
     neo4j_session: neo4j.Session,
-    aioboto3_session: aioboto3.Session,
+    aiobotocore_session: AioSession,
     regions: list[str],
     current_aws_account_id: str,
     update_tag: int,
     common_job_parameters: dict,
     *,
-    aioboto3_session_factory: Callable[[], aioboto3.Session] | None = None,
+    aiobotocore_session_factory: Callable[[], AioSession] | None = None,
 ) -> None:
     """
     Sync ECR image layers. This fetches detailed layer information for ECR images
@@ -1644,7 +1625,7 @@ def sync(
     via the 'ecr' module before running this.
 
     Layer fetching can be slow for accounts with many container images.
-    Credential recovery requires aioboto3_session_factory.
+    Credential recovery requires aiobotocore_session_factory.
     """
 
     all_fetches_complete = True
@@ -1808,7 +1789,7 @@ def sync(
             )
 
             async def _fetch_with_async_client(
-                aioboto3_session: aioboto3.Session,
+                aiobotocore_session: AioSession,
             ) -> tuple[
                 dict[str, dict[str, list[str]]],
                 dict[str, str],
@@ -1818,8 +1799,8 @@ def sync(
                 set[str],
                 dict[str, dict[str, str]],
             ]:
-                async with create_aioboto3_client(
-                    aioboto3_session, "ecr", region_name=region
+                async with create_aiobotocore_client(
+                    aiobotocore_session, "ecr", region_name=region
                 ) as ecr_client:
                     layer_results = await fetch_image_layers_async(
                         ecr_client,
@@ -1851,7 +1832,7 @@ def sync(
                         read_digests,
                         label_provenance_by_digest,
                     ) = loop.run_until_complete(
-                        _fetch_with_async_client(aioboto3_session)
+                        _fetch_with_async_client(aiobotocore_session)
                     )
                     all_fetches_complete = (
                         all_fetches_complete and region_fetch_complete
@@ -1862,7 +1843,7 @@ def sync(
                     if (
                         attempt == 1
                         or error_code not in CREDENTIAL_REFRESH_ERROR_CODES
-                        or aioboto3_session_factory is None
+                        or aiobotocore_session_factory is None
                     ):
                         raise
                     logger.warning(
@@ -1870,7 +1851,7 @@ def sync(
                         region,
                         error_code,
                     )
-                    aioboto3_session = aioboto3_session_factory()
+                    aiobotocore_session = aiobotocore_session_factory()
 
             logger.info(
                 f"Successfully fetched layers for {len(image_layers_data)} images"

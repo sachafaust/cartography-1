@@ -8,7 +8,6 @@ from cartography.models.core.relationships import CartographyRelSchema
 from cartography.models.core.relationships import LinkDirection
 from cartography.models.core.relationships import make_source_node_matcher
 from cartography.models.core.relationships import make_target_node_matcher
-from cartography.models.core.relationships import OtherRelationships
 from cartography.models.core.relationships import SourceNodeMatcher
 from cartography.models.core.relationships import TargetNodeMatcher
 
@@ -29,6 +28,26 @@ class LangSmithDeploymentNodeProperties(CartographyNodeProperties):
     source: PropertyRef = PropertyRef(
         "source",
         description="Where the deployment image comes from, for example github or external_docker.",
+    )
+    repo_url: PropertyRef = PropertyRef(
+        "repo_url",
+        description=(
+            "Git repository the deployment builds from. Any embedded credential is removed."
+        ),
+    )
+    build_on_push: PropertyRef = PropertyRef(
+        "build_on_push",
+        description="Whether a push to the repository redeploys automatically.",
+    )
+    custom_url: PropertyRef = PropertyRef(
+        "custom_url",
+        description=(
+            "Custom URL configured for the deployment, rather than one LangSmith assigns."
+        ),
+    )
+    listener_id: PropertyRef = PropertyRef(
+        "listener_id",
+        description="Self-hosted or hybrid listener that runs the deployment, if any.",
     )
     image_version: PropertyRef = PropertyRef(
         "image_version", description="Image version currently deployed."
@@ -74,42 +93,21 @@ class LangSmithDeploymentNodeProperties(CartographyNodeProperties):
 
 
 @dataclass(frozen=True)
-class LangSmithDeploymentToOrganizationRelProperties(CartographyRelProperties):
-    lastupdated: PropertyRef = PropertyRef("lastupdated", set_in_kwargs=True)
-
-
-@dataclass(frozen=True)
-# (:LangSmithOrganization)-[:RESOURCE]->(:LangSmithDeployment)
-class LangSmithDeploymentToOrganizationRel(CartographyRelSchema):
-    """Links an organization to a deployment running within it."""
-
-    target_node_label: str = "LangSmithOrganization"
-    target_node_matcher: TargetNodeMatcher = make_target_node_matcher(
-        {"id": PropertyRef("ORG_ID", set_in_kwargs=True)},
-    )
-    direction: LinkDirection = LinkDirection.INWARD
-    rel_label: str = "RESOURCE"
-    properties: LangSmithDeploymentToOrganizationRelProperties = (
-        LangSmithDeploymentToOrganizationRelProperties()
-    )
-
-
-@dataclass(frozen=True)
 class LangSmithDeploymentToWorkspaceRelProperties(CartographyRelProperties):
     lastupdated: PropertyRef = PropertyRef("lastupdated", set_in_kwargs=True)
 
 
 @dataclass(frozen=True)
-# (:LangSmithWorkspace)-[:CONTAINS]->(:LangSmithDeployment)
+# (:LangSmithWorkspace)-[:RESOURCE]->(:LangSmithDeployment)
 class LangSmithDeploymentToWorkspaceRel(CartographyRelSchema):
     """Links a deployment to the workspace that owns it."""
 
     target_node_label: str = "LangSmithWorkspace"
     target_node_matcher: TargetNodeMatcher = make_target_node_matcher(
-        {"id": PropertyRef("tenant_id")},
+        {"id": PropertyRef("WORKSPACE_ID", set_in_kwargs=True)},
     )
     direction: LinkDirection = LinkDirection.INWARD
-    rel_label: str = "CONTAINS"
+    rel_label: str = "RESOURCE"
     properties: LangSmithDeploymentToWorkspaceRelProperties = (
         LangSmithDeploymentToWorkspaceRelProperties()
     )
@@ -151,15 +149,16 @@ class LangSmithDeploymentToResourceTagRel(CartographyRelSchema):
 
 @dataclass(frozen=True)
 class LangSmithDeploymentSchema(CartographyNodeSchema):
-    """A LangGraph Platform deployment serving an agent."""
+    """
+    A LangGraph Platform deployment serving an agent.
+
+    The workspace is the sub-resource, so Cartography cleans these up one workspace at a
+    time, and only in workspaces it read in full. A workspace it can't read keeps its
+    existing nodes, and a workspace that is deleted takes them with it.
+    """
 
     label: str = "LangSmithDeployment"
     properties: LangSmithDeploymentNodeProperties = LangSmithDeploymentNodeProperties()
-    sub_resource_relationship: LangSmithDeploymentToOrganizationRel = (
-        LangSmithDeploymentToOrganizationRel()
-    )
-    other_relationships: OtherRelationships = OtherRelationships(
-        [
-            LangSmithDeploymentToWorkspaceRel(),
-        ],
+    sub_resource_relationship: LangSmithDeploymentToWorkspaceRel = (
+        LangSmithDeploymentToWorkspaceRel()
     )

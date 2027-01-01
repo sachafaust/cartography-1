@@ -43,7 +43,7 @@ members who hold it in each workspace.
 ```cypher
 MATCH (u:LangSmithUser)-[:HAS_MEMBERSHIP]->(m:LangSmithWorkspaceMembership)
       -[:HAS_ROLE]->(r:LangSmithRole)-[:GRANTS]->(:LangSmithPermission {name: 'deployments:read'})
-MATCH (m)-[:IN_WORKSPACE]->(w:LangSmithWorkspace)
+MATCH (w:LangSmithWorkspace)-[:RESOURCE]->(m)
 RETURN w.name, r.name, collect(u.email)
 ```
 
@@ -105,8 +105,9 @@ MATCH (org:LangSmithOrganization)-[:RESOURCE]->(p:LangSmithAccessPolicy)
 MATCH (org)-[:RESOURCE]->(w:LangSmithWorkspace)-[:RESOURCE]->(proj:LangSmithProject)
 WHERE (target:LangSmithRole AND (target.access_scope = 'organization' OR
   (target.access_scope = 'workspace' AND EXISTS {
-    MATCH (target)<-[:HAS_ROLE]-(assignment)-[:IN_WORKSPACE]->(w)
-    WHERE assignment:LangSmithWorkspaceMembership OR assignment:LangSmithUserGroupGrant
+    MATCH (target)<-[:HAS_ROLE]-(assignment)
+    WHERE (assignment:LangSmithWorkspaceMembership AND (w)-[:RESOURCE]->(assignment))
+       OR (assignment:LangSmithUserGroupGrant AND (assignment)-[:IN_WORKSPACE]->(w))
   })))
   OR (target:LangSmithUserGroup
   AND (a.all_workspaces OR w.id IN a.workspace_ids)
@@ -116,6 +117,14 @@ WHERE (target:LangSmithRole AND (target.access_scope = 'organization' OR
 UNWIND p.condition_tag_keys AS tag_key
 OPTIONAL MATCH (proj)-[:TAGGED]->(t:LangSmithResourceTag {key: tag_key})
 RETURN p.name, p.effect, p.condition_summary, target.name, w.name, proj.name, tag_key, t.value
+```
+
+## Find which workspaces a key can reach
+
+```cypher
+MATCH (k:LangSmithApiKey)-[:SCOPED_TO]->(w:LangSmithWorkspace)
+WHERE k.revoked_at IS NULL
+RETURN k.id, k.name, k.key_type, k.is_tracing_key, collect(w.name)
 ```
 
 ## Find untagged tracing projects
@@ -131,6 +140,27 @@ RETURN w.name, proj.name
 ## Find deployments that can be shared outside the organization
 
 ```cypher
-MATCH (w:LangSmithWorkspace)-[:CONTAINS]->(d:LangSmithDeployment {shareable: true})
+MATCH (w:LangSmithWorkspace)-[:RESOURCE]->(d:LangSmithDeployment {shareable: true})
 RETURN w.name, d.name, d.url
+```
+
+## Find data anyone can read without an account
+
+```cypher
+MATCH (w:LangSmithWorkspace)-[:RESOURCE]->(s:LangSmithPublicShare)
+RETURN w.name, s.share_type, s.entity_name, s.project_name, s.created_at
+ORDER BY s.created_at DESC
+```
+
+## Find where traces leave LangSmith
+
+```cypher
+MATCH (w:LangSmithWorkspace)-[:RESOURCE]->(h:LangSmithWebhook)
+RETURN w.name AS workspace, h.source AS kind, h.scheme + '://' + h.host AS target,
+       h.rule_name AS name
+UNION
+MATCH (w:LangSmithWorkspace)-[:RESOURCE]->(d:LangSmithBulkExportDestination)
+RETURN w.name AS workspace, 'bulk_export' AS kind,
+       coalesce(d.endpoint_url, 's3:/') + '/' + coalesce(d.bucket_name, '') AS target,
+       d.name AS name
 ```

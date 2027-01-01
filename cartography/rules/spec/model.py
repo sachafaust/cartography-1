@@ -790,6 +790,9 @@ class Module(str, Enum):
     KUBERNETES = "Kubernetes"
     """Kubernetes cluster security"""
 
+    LANGSMITH = "LangSmith"
+    """LangSmith LLM observability and agent deployment platform"""
+
     LASTPASS = "LastPass"
     """LastPass password manager"""
 
@@ -826,6 +829,9 @@ class Module(str, Enum):
     SENTINELONE = "SentinelOne"
     """SentinelOne endpoint security"""
 
+    SENTRY = "Sentry"
+    """Sentry error monitoring"""
+
     SNIPEIT = "snipeit"
     """Snipe-IT asset management"""
 
@@ -838,8 +844,11 @@ class Module(str, Enum):
     TRIVY = "Trivy"
     """Trivy vulnerability scanner"""
 
-    SUBIMAGE = "SubImage"
-    """SubImage platform"""
+    SUBIMAGE = "Subimage"
+    """Subimage platform"""
+
+    ZIZMOR = "Zizmor"
+    """zizmor GitHub Actions static analysis"""
 
     ZOOM = "Zoom"
     """Zoom collaboration platform"""
@@ -880,6 +889,7 @@ MODULE_TO_CARTOGRAPHY_INTEL = {
     Module.KANDJI: "kandji",
     Module.KEYCLOAK: "keycloak",
     Module.KUBERNETES: "kubernetes",
+    Module.LANGSMITH: "langsmith",
     Module.LASTPASS: "lastpass",
     Module.OCI: "oci",
     Module.OKTA: "okta",
@@ -892,10 +902,12 @@ MODULE_TO_CARTOGRAPHY_INTEL = {
     Module.NEON: "neon",
     Module.SEMGREP: "semgrep",
     Module.SENTINELONE: "sentinelone",
+    Module.SENTRY: "sentry",
     Module.SNIPEIT: "snipeit",
     Module.SPACELIFT: "spacelift",
     Module.TAILSCALE: "tailscale",
     Module.TRIVY: "trivy",
+    Module.ZIZMOR: "zizmor",
     Module.ZOOM: "zoom",
     Module.SUBIMAGE: "subimage",
 }

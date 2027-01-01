@@ -53,7 +53,7 @@ These instances are open to the internet either through permissive inbound IP pe
 
 If you know a lot about AWS, you may have noticed that EC2 instances [don't actually have an exposed_internet field](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Instance.html). We're able to query for this because Cartography performs some [data enrichment](#data-enrichment) to add this field to AWSEC2Instance nodes.
 
-### Which [S3](https://aws.amazon.com/s3/) buckets have a policy granting any level of anonymous access to the bucket?
+### Which [S3](https://aws.amazon.com/s3/) buckets allow any level of anonymous access through their policy or their ACL?
 ```cypher
 MATCH (s:AWSS3Bucket)
 WHERE s.anonymous_access = true
@@ -62,7 +62,7 @@ RETURN s
 
 ![S3 buckets that allow anon access](../images/anonbuckets.png)
 
-These S3 buckets allow for any user to read data from them anonymously. Similar to the EC2 instance example above, S3 buckets returned by the S3 API [don't actually have an anonymous_access field](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Bucket.html) and this field is added by one of Cartography's [data augmentation steps](#data-enrichment).
+Each of these S3 buckets allows anonymous users to perform at least one S3 operation, such as reading objects, writing objects, or changing the bucket ACL. Similar to the EC2 instance example above, S3 buckets returned by the S3 API [don't actually have an anonymous_access field](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Bucket.html) and this field is added by one of Cartography's [data augmentation steps](#data-enrichment). To find only the buckets that are public through their bucket policy, use `WHERE s.policy_anonymous_access = true` instead. For their ACL, use `WHERE s.acl_anonymous_access = true`.
 
 A couple of other things to notice: instead of using the "{}" notation to filter for anonymous buckets, we can use SQL-style `WHERE` clauses. Also, we used the SQL-style `AS` operator to relabel our output header rows.
 
@@ -132,6 +132,10 @@ The result will look like this:
   "versioning_status": "Enabled",
   "block_public_acls": true,
   "anonymous_actions": [],
+  "policy_anonymous_access": false,
+  "policy_anonymous_actions": [],
+  "acl_anonymous_access": false,
+  "acl_anonymous_actions": [],
   "name": "my-fake-bucket-123",
   "lastupdated": 1688605272,
   "encryption_algorithm": "AES256",
@@ -185,7 +189,9 @@ several node types. When the signal is entirely local to one API response, compu
 
 Note that "the internet" is not a node. It is modelled as the `0.0.0.0/0` range:
 `(:AWSIpRange {range: '0.0.0.0/0'})`, `(:GCPIpRange {id: '0.0.0.0/0'})`, or on Azure a
-`source_address_prefix` of `*`, `Internet` or `0.0.0.0/0`.
+`source_address_prefix` of `*`, `Internet` or `0.0.0.0/0`. On AWS, the IPv6 range
+`(:AWSIpRange {range: '::/0'})` counts in the same way for dual-stack v2 load balancers
+(application and network), EC2 instances, and ECS containers.
 
 #### Per-resource derivations
 
@@ -196,15 +202,19 @@ missing property means "not found exposed" rather than a stored `false`.
 
 	- **Elastic Load Balancers**: The `exposed_internet` flag is set to `True` when the load balancer's `scheme` field is set to `internet-facing`, and the load balancer has an attached source security group with rules allowing `0.0.0.0/0` ingress on ports or port ranges matching listeners on the load balancer. This scheme indicates that the load balancer has a public DNS name that resolves to a public IP address.
 
-	- **Application Load Balancers**: The `exposed_internet` flag is set to `True` when the load balancer's `scheme` field is set to `internet-facing`, and the load balancer has an attached security group with rules allowing `0.0.0.0/0` ingress on ports or port ranges matching listeners on the load balancer. This scheme indicates that the load balancer has a public DNS name that resolves to a public IP address.
+	- **Application Load Balancers**: The `exposed_internet` flag is set to `True` when the load balancer's `scheme` field is set to `internet-facing`, and the load balancer has an attached security group with rules allowing `0.0.0.0/0` ingress on ports or port ranges matching listeners on the load balancer. This scheme indicates that the load balancer has a public DNS name that resolves to a public IP address. A rule allowing `::/0` ingress counts in the same way when the load balancer's `ip_address_type` starts with `dualstack`.
+
+	- **Network Load Balancers**: The `exposed_internet` flag is set to `True` when the load balancer's `scheme` field is set to `internet-facing` and the load balancer has at least one listener, whether or not it has a security group. A network load balancer with an attached security group also meets the Application Load Balancer conditions above, including the `::/0` rule for a dual-stack load balancer, but those conditions don't change its result because the scheme and listener already set the flag.
 
 	- **EC2 instances**: The `exposed_internet` flag on an EC2 instance is set to `True` when any of following apply:
 
 		- The instance is part of an EC2 security group or is connected to a network interface connected to an EC2 security group that allows connectivity from the 0.0.0.0/0 subnet.
 
+		- A network interface of the instance has an IPv6 address and is connected to an EC2 security group that allows connectivity from `::/0`. This check does not read the subnet route table.
+
 		- The instance is connected to an Elastic Load Balancer that has its own `exposed_internet` flag set to `True`.
 
-		- The instance is connected to a TargetGroup which is attached to a Listener on an Application Load Balancer (elbv2) that has its own `exposed_internet` flag set to `True`.
+		- The instance is connected to a TargetGroup which is attached to a Listener on an Application or Network Load Balancer (elbv2) that has its own `exposed_internet` flag set to `True`.
 
 	- **ElasticSearch domain**: `exposed_internet` is set to `True` if the ElasticSearch domain has a policy applied to it that makes it internet-accessible. This policy determination is made by using the [policyuniverse](https://github.com/Netflix-Skunkworks/policyuniverse) library. The code for this augmentation is implemented at `cartography.intel.aws.elasticsearch._is_internet_exposed()`.
 
@@ -226,14 +236,20 @@ missing property means "not found exposed" rather than a stored `false`.
 
 - `anonymous_access` indicates whether the asset allows access without needing to specify an identity.
 
-	- **S3 buckets**: Two independent paths can set `anonymous_access` and
-	  `anonymous_actions`. The ACL analysis directly matches `AWSS3Acl` records
-	  whose URI names the predefined AWS
-	  ["Authenticated Users" or "All Users" groups](https://docs.aws.amazon.com/AmazonS3/latest/dev/acl-overview.html#specifying-grantee-predefined-groups),
-	  then maps the ACL permission to S3 actions. Bucket policies are evaluated
-	  separately with the
+	- **S3 buckets**: Cartography keeps the result of each source in its own
+	  properties. It evaluates the bucket policy with the
 	  [policyuniverse](https://github.com/Netflix-Skunkworks/policyuniverse)
-	  library.
+	  library and stores the result in `policy_anonymous_access` and
+	  `policy_anonymous_actions`. The ACL analysis matches each `AWSS3Acl` record
+	  whose URI names the predefined AWS
+	  ["Authenticated Users" or "All Users" groups](https://docs.aws.amazon.com/AmazonS3/latest/dev/acl-overview.html#specifying-grantee-predefined-groups)
+	  and stores the result in `acl_anonymous_access` and `acl_anonymous_actions`.
+	  `anonymous_access` and `anonymous_actions` combine the two, so
+	  `anonymous_access` is true when either source allows anonymous access. A
+	  source that Cartography has not read yet has a null result, and the combined
+	  result is then null, not false, unless the other source is public. None of
+	  these properties apply AWS overrides such as disabled ACLs or Block Public
+	  Access yet. The `AWSS3Bucket` schema docs list every combination.
 
 ### Extending Cartography with Analysis Jobs
 You can add your own custom attributes and relationships without writing Python code!  Here's [how](../dev/writing-analysis-jobs.md).

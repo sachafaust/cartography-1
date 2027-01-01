@@ -75,6 +75,7 @@ SIMPSON_CORP_ROUTES: dict[Route, Any] = {
         None,
     ): apikeys.LANGSMITH_PATS,
     ("/api/v1/platform/orgs/current/scim/tokens", None): apikeys.LANGSMITH_SCIM_TOKENS,
+    ("/api/v1/orgs/current/tracing-keys", None): apikeys.LANGSMITH_TRACING_KEYS,
     **_per_workspace("/api/v1/api-key", apikeys.LANGSMITH_WORKSPACE_KEYS),
     (
         "/api/v1/orgs/current/sso-settings",
@@ -87,6 +88,7 @@ SIMPSON_CORP_ROUTES: dict[Route, Any] = {
     ("/orgs/current/data-planes", None): workspace_resources.LANGSMITH_DATA_PLANES,
     **_user_group_routes(),
     **_per_workspace("/v2/deployments", deployments.LANGSMITH_DEPLOYMENTS),
+    **_per_workspace("/api/v1/agents", deployments.LANGSMITH_AGENT_LISTINGS),
     **_same_in_every_workspace(
         "/v2/auth/providers", agent_auth.LANGSMITH_OAUTH_PROVIDERS
     ),
@@ -113,11 +115,24 @@ SIMPSON_CORP_ROUTES: dict[Route, Any] = {
     **_per_workspace(
         "/api/v1/workspaces/current/taggings", workspace_resources.LANGSMITH_TAGGINGS
     ),
-    **_per_workspace(
-        "/api/v1/platform/oauth/clients", workspace_resources.LANGSMITH_OAUTH_CLIENTS
-    ),
+    (
+        "/api/v1/platform/oauth/clients",
+        None,
+    ): workspace_resources.LANGSMITH_OAUTH_CLIENTS,
     **_per_workspace(
         "/api/v1/platform/mcp-vendors", workspace_resources.LANGSMITH_MCP_VENDORS
+    ),
+    **_per_workspace(
+        "/api/v1/workspaces/current/shared", workspace_resources.LANGSMITH_SHARED
+    ),
+    **_per_workspace("/api/v1/repos", workspace_resources.LANGSMITH_PUBLIC_REPOS),
+    **_per_workspace("/api/v1/runs/rules", workspace_resources.LANGSMITH_RUN_RULES),
+    **_per_workspace(
+        "/api/v1/prompt-webhooks", workspace_resources.LANGSMITH_PROMPT_WEBHOOKS
+    ),
+    **_per_workspace(
+        "/api/v1/bulk-exports/destinations",
+        workspace_resources.LANGSMITH_BULK_EXPORT_DESTINATIONS,
     ),
     (
         "/api/v1/platform/mcp-vendors/arcade/mcp-servers",
@@ -138,22 +153,28 @@ class FakeLangSmithClient:
 
     Unknown routes answer 404, as the real API does. Routes in ``failures`` fail with the
     given status, or with a timeout when the status is None, the way the real client
-    reports them. Deployments in ``cold_deployment_urls`` fail their assistant search,
-    the way a scaled-to-zero deployment times out.
+    reports them. A ``view`` query parameter is part of the route:
+    ``("/orgs/current/data-planes?view=SUMMARY", None)`` answers the summary view only.
     """
 
     def __init__(
         self,
         routes: dict[Route, Any] | None = None,
         failures: dict[Route, int | None] | None = None,
-        cold_deployment_urls: frozenset[str] = frozenset(),
     ) -> None:
         self.routes = SIMPSON_CORP_ROUTES if routes is None else routes
         self.failures = {**USER_GROUP_FAILURES, **(failures or {})}
-        self.cold_deployment_urls = cold_deployment_urls
 
-    def get(self, path: str, *, tenant_id: str | None = None, **_: Any) -> Any:
-        route = (path, tenant_id)
+    def get(
+        self,
+        path: str,
+        *,
+        tenant_id: str | None = None,
+        params: dict[str, Any] | None = None,
+        **_: Any,
+    ) -> Any:
+        view = (params or {}).get("view")
+        route = (f"{path}?view={view}" if view else path, tenant_id)
         if route in self.failures:
             status = self.failures[route]
             if status == 400:
@@ -168,13 +189,3 @@ class FakeLangSmithClient:
     get_paginated = get
     get_paginated_envelope = get
     get_cursor_paginated = get
-
-    def search_assistants(
-        self, deployment_url: str, tenant_id: str
-    ) -> tuple[list[dict[str, Any]], bool]:
-        if deployment_url in self.cold_deployment_urls:
-            return [], False
-        return (
-            copy.deepcopy(deployments.LANGSMITH_ASSISTANTS.get(deployment_url, [])),
-            True,
-        )

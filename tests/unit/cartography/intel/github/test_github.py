@@ -6,6 +6,7 @@ from copy import deepcopy
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone as tz
+from unittest.mock import ANY
 from unittest.mock import Mock
 from unittest.mock import patch
 
@@ -21,6 +22,7 @@ from cartography.intel.github.repos import GitHubRepoSyncResult
 from cartography.intel.github.util import _GRAPHQL_RATE_LIMIT_REMAINING_THRESHOLD
 from cartography.intel.github.util import fetch_all
 from cartography.intel.github.util import fetch_all_rest_api_pages
+from cartography.intel.github.util import get_file_content
 from cartography.intel.github.util import github_org_url
 from cartography.intel.github.util import handle_rate_limit_sleep
 from cartography.intel.github.util import handle_rest_rate_limit_sleep
@@ -59,6 +61,58 @@ def posture_syncs():
             "app_installations": app_installations_sync,
             "webhooks": webhooks_sync,
         }
+
+
+def test_start_github_ingestion_stops_before_writing_an_instance_without_a_snapshot() -> (
+    None
+):
+    from cartography.intel.github import start_github_ingestion
+    from cartography.intel.github.personal_access_token_snapshots import SnapshotError
+
+    github_config = {
+        "organization": [{"name": "acme", "url": "https://ghe.example.com/api/graphql"}]
+    }
+    config = Mock(
+        github_config=b64encode(json.dumps(github_config).encode()).decode(),
+        github_enterprise_server_token_source="gs://example-bucket/ghes/",
+        update_tag=123,
+    )
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                "cartography.intel.github.personal_access_token_snapshots.read",
+                return_value={"https://other.example.com": {}},
+            )
+        )
+        stack.enter_context(
+            patch("cartography.intel.github.make_credential", return_value="token")
+        )
+        stack.enter_context(
+            patch(
+                "cartography.intel.github.users.get_organization",
+                return_value=(
+                    [],
+                    [],
+                    {"url": "https://ghe.example.com/acme", "login": "acme"},
+                ),
+            )
+        )
+        stack.enter_context(
+            patch("cartography.intel.supply_chain.migrate_source_folder_urls")
+        )
+        organizations_sync = stack.enter_context(
+            patch(
+                "cartography.intel.github.organizations.sync",
+                side_effect=AssertionError("wrote the organization"),
+            )
+        )
+
+        with pytest.raises(SnapshotError, match="https://ghe.example.com"):
+            start_github_ingestion(
+                Mock(), config, skip_unscoped_cleanup=True, skip_ghcr=True
+            )
+
+    organizations_sync.assert_not_called()
 
 
 @patch("cartography.intel.github.repos.cleanup_orphaned_github_branches")
@@ -127,6 +181,7 @@ def test_start_github_ingestion_defers_global_cleanup_until_after_all_orgs(
     }
     config = Mock(
         github_config=b64encode(json.dumps(github_config).encode()).decode(),
+        github_enterprise_server_token_source=None,
         update_tag=123,
         github_commit_lookback_days=7,
     )
@@ -279,6 +334,7 @@ def test_start_github_ingestion_can_skip_unscoped_cleanup(
     }
     config = Mock(
         github_config=b64encode(json.dumps(github_config).encode()).decode(),
+        github_enterprise_server_token_source=None,
         update_tag=123,
         github_commit_lookback_days=7,
     )
@@ -338,6 +394,101 @@ def test_start_github_ingestion_can_skip_unscoped_cleanup(
     assert mock_supply_chain_sync.call_count == 0
 
 
+def test_start_github_ingestion_keys_org_resources_by_the_servers_org_url(
+    posture_syncs: dict[str, Mock],
+) -> None:
+    proxy_url = "https://proxy.example.com/ghe/api/graphql"
+    server_org_url = "https://ghe.example.com/acme"
+    github_config = {"organization": [{"name": "acme", "url": proxy_url}]}
+    config = Mock(
+        github_config=b64encode(json.dumps(github_config).encode()).decode(),
+        github_enterprise_server_token_source="gs://example-bucket/ghes/",
+        update_tag=123,
+        github_commit_lookback_days=7,
+    )
+    token_snapshots: dict[str, dict[str, list]] = {
+        "https://ghe.example.com": {"personal_access_tokens": []}
+    }
+    with ExitStack() as stack:
+        org_scoped_syncs = {
+            name: stack.enter_context(patch(f"cartography.intel.github.{name}"))
+            for name in (
+                "personal_access_tokens.sync",
+                "dependabot_alerts.sync",
+                "codeowners.sync",
+                "actions.sync",
+                "commits.sync_github_commits",
+            )
+        }
+        org_scoped_syncs["actions.sync"].return_value = []
+        stack.enter_context(
+            patch(
+                "cartography.intel.github.personal_access_token_snapshots.read",
+                return_value=token_snapshots,
+            )
+        )
+        token_snapshot_sync = stack.enter_context(
+            patch("cartography.intel.github.personal_access_token_snapshots.sync")
+        )
+        get_repos_from_graph = stack.enter_context(
+            patch("cartography.intel.github._get_repos_from_graph", return_value=[])
+        )
+        for target, kwargs in (
+            ("make_credential", {"return_value": "token"}),
+            (
+                "users.get_organization",
+                {"return_value": ([], [], {"url": server_org_url, "login": "acme"})},
+            ),
+            (
+                "users.sync",
+                {
+                    "return_value": [
+                        {
+                            "url": "https://ghe.example.com/member",
+                            "MEMBER_OF": server_org_url,
+                        },
+                        {
+                            "url": "https://ghe.example.com/enterprise-owner",
+                            "UNAFFILIATED": server_org_url,
+                        },
+                    ]
+                },
+            ),
+            ("external_identities.sync", {}),
+            (
+                "repos.sync",
+                {
+                    "return_value": GitHubRepoSyncResult(
+                        repos=[],
+                        manifests=[],
+                        manifests_cleanup_safe=True,
+                        repos_complete=True,
+                    )
+                },
+            ),
+            ("teams.sync_github_teams", {}),
+            ("repos.get", {"return_value": []}),
+        ):
+            stack.enter_context(patch(f"cartography.intel.github.{target}", **kwargs))
+        from cartography.intel.github import start_github_ingestion
+
+        start_github_ingestion(
+            Mock(), config, skip_unscoped_cleanup=True, skip_ghcr=True
+        )
+
+    get_repos_from_graph.assert_called_once_with(ANY, server_org_url)
+    token_snapshot_sync.assert_called_once_with(
+        ANY,
+        token_snapshots,
+        {server_org_url: {"https://ghe.example.com/member"}},
+        {"UPDATE_TAG": 123},
+    )
+    org_scoped_syncs["app_installations.sync"] = posture_syncs["app_installations"]
+    org_scoped_syncs["webhooks.sync"] = posture_syncs["webhooks"]
+    for name, sync in org_scoped_syncs.items():
+        assert sync.call_args.kwargs["org_url"] == server_org_url, name
+
+
 @patch("cartography.intel.github.repos.cleanup_orphaned_github_branches")
 @patch("cartography.intel.github.repos.cleanup_global_resources")
 @patch(
@@ -355,6 +506,7 @@ def test_start_github_ingestion_skips_global_cleanup_when_no_orgs_configured(
     github_config: dict[str, list[dict[str, str]]] = {"organization": []}
     config = Mock(
         github_config=b64encode(json.dumps(github_config).encode()).decode(),
+        github_enterprise_server_token_source=None,
         update_tag=123,
         github_commit_lookback_days=7,
     )
@@ -831,6 +983,49 @@ def test_fetch_all_rest_api_pages_retries_connection_errors(
     mock_sleep.assert_called_once_with(2)
 
 
+@pytest.mark.parametrize(
+    ("base_url", "next_link", "expected_second_request"),
+    [
+        (
+            "https://api.github.com",
+            "https://api.github.com/organizations/1/repos?page=2",
+            "https://api.github.com/organizations/1/repos?page=2",
+        ),
+        (
+            "https://ghe.example.com/api/v3",
+            "https://ghe.example.com/api/v3/organizations/1/repos?page=2",
+            "https://ghe.example.com/api/v3/organizations/1/repos?page=2",
+        ),
+        (
+            "https://proxy.example.com/ghe/api/v3",
+            "https://ghe.example.com/api/v3/organizations/1/repos?page=2",
+            "https://proxy.example.com/ghe/api/v3/organizations/1/repos?page=2",
+        ),
+    ],
+    ids=["github.com", "enterprise", "enterprise behind a proxy"],
+)
+@patch("cartography.intel.github.util.handle_rest_rate_limit_sleep")
+@patch("cartography.intel.github.util.requests.get")
+def test_fetch_all_rest_api_pages_follows_next_page_through_the_configured_base(
+    mock_requests_get,
+    mock_handle_rest_rate_limit_sleep,
+    base_url,
+    next_link,
+    expected_second_request,
+):
+    first_page = Mock(
+        json=Mock(return_value={"items": [{"id": 1}]}),
+        headers={"Link": f'<{next_link}>; rel="next", <{next_link}>; rel="last"'},
+    )
+    second_page = Mock(json=Mock(return_value={"items": [{"id": 2}]}), headers={})
+    mock_requests_get.side_effect = [first_page, second_page]
+
+    result = fetch_all_rest_api_pages("token", base_url, "/orgs/acme/repos", "items")
+
+    assert result == [{"id": 1}, {"id": 2}]
+    assert mock_requests_get.call_args_list[1].args[0] == expected_second_request
+
+
 def _server_error() -> Mock:
     response = Mock(status_code=500, headers={})
     response.raise_for_status = Mock(side_effect=HTTPError(response=response))
@@ -865,6 +1060,39 @@ def test_get_repo_secrets_retries_github_dotcom_server_errors(
         get_repo_secrets("token", "https://api.github.com/graphql", "org", "repo")
 
     assert mock_requests_get.call_count == 5
+
+
+def _contents_response(body: typing.Any) -> Response:
+    response = Response()
+    response.status_code = 200
+    response._content = json.dumps(body).encode()
+    return response
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "body, expected",
+    [
+        (
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": b64encode(b"FROM alpine\n").decode(),
+            },
+            "FROM alpine\n",
+        ),
+        ([{"type": "file", "name": "Dockerfile", "path": "app/Dockerfile"}], None),
+    ],
+    ids=["file", "directory"],
+)
+@patch("cartography.intel.github.util.requests.get")
+def test_get_file_content_returns_none_for_a_directory(
+    mock_requests_get: Mock,
+    body: typing.Any,
+    expected: str | None,
+) -> None:
+    mock_requests_get.return_value = _contents_response(body)
+
+    assert get_file_content("token", "org", "repo", "app") == expected
 
 
 @pytest.mark.parametrize(
@@ -1032,6 +1260,7 @@ def test_identity_failure_does_not_stop_later_resources_or_organizations() -> No
                 }
             ).encode()
         ).decode(),
+        github_enterprise_server_token_source=None,
         update_tag=123,
         github_commit_lookback_days=7,
     )

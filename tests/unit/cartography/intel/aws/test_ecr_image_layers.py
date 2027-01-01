@@ -378,17 +378,20 @@ def test_transform_ecr_image_layers_empty_input():
     assert memberships == []
 
 
-@pytest.mark.parametrize("error_code", ["AccessDenied", "AccessDeniedException"])
-def test_batch_get_manifest_access_denied_returns_empty_result(error_code):
-    """Test that access-denied errors are non-fatal when fetching manifests."""
+@pytest.mark.parametrize(
+    "error_code",
+    [
+        "AccessDenied",
+        "AccessDeniedException",
+        "ImageNotFoundException",
+        "RepositoryNotFoundException",
+    ],
+)
+def test_batch_get_manifest_skippable_error_returns_empty_result(error_code):
+    """Test that access-denied and deleted-image errors are non-fatal when fetching manifests."""
     mock_ecr_client = AsyncMock()
     mock_ecr_client.batch_get_image.side_effect = ClientError(
-        {
-            "Error": {
-                "Code": error_code,
-                "Message": "Not authorized to perform ecr:BatchGetImage",
-            }
-        },
+        {"Error": {"Code": error_code, "Message": error_code}},
         "BatchGetImage",
     )
 
@@ -480,6 +483,25 @@ def test_batch_get_manifest_transient_aws_error_raises_skip_signal():
                 ["application/vnd.oci.image.manifest.v1+json"],
             )
         )
+
+
+def test_get_blob_json_via_presigned_returns_empty_for_deleted_repository():
+    mock_ecr_client = AsyncMock()
+    mock_ecr_client.get_download_url_for_layer.side_effect = ClientError(
+        {"Error": {"Code": "RepositoryNotFoundException", "Message": "deleted"}},
+        "GetDownloadUrlForLayer",
+    )
+
+    blob = asyncio.run(
+        get_blob_json_via_presigned(
+            mock_ecr_client,
+            "example/repository",
+            "sha256:config",
+            AsyncMock(),
+        )
+    )
+
+    assert blob == {}
 
 
 def test_get_blob_json_via_presigned_retries_remote_protocol_error(mocker):
@@ -1441,7 +1463,7 @@ def _stub_sync_dependencies(mocker, sessions_seen: list) -> None:
 
     mocker.patch.object(
         ecr_layers,
-        "create_aioboto3_client",
+        "create_aiobotocore_client",
         side_effect=lambda session, _service, **_kwargs: _FakeClientContext(session),
     )
 
@@ -1467,7 +1489,7 @@ def _run_sync(neo4j_session, session_factory=None, initial_session="session-0"):
         "1234",
         123456789,
         {"UPDATE_TAG": 123456789, "AWS_ID": "1234"},
-        aioboto3_session_factory=session_factory,
+        aiobotocore_session_factory=session_factory,
     )
 
 

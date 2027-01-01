@@ -10,6 +10,7 @@ from kubernetes.client.models import V1Pod
 
 from cartography.client.core.tx import load
 from cartography.graph.job import GraphJob
+from cartography.intel.kubernetes.nodes import NodePlatform
 from cartography.intel.kubernetes.util import format_resource_quantities
 from cartography.intel.kubernetes.util import get_controller_owner_reference
 from cartography.intel.kubernetes.util import get_epoch
@@ -37,13 +38,42 @@ def _get_claim_name_by_volume_name(pod: V1Pod) -> dict[str, str]:
     return claims
 
 
+def _container_type(container: Any, declared_as: str) -> str:
+    # A native sidecar is an init container with restartPolicy Always: it
+    # starts before the app containers and runs for the life of the pod.
+    if declared_as == "init" and container.restart_policy == "Always":
+        return "sidecar"
+    return declared_as
+
+
+def _pod_spec_containers(pod: V1Pod) -> Iterator[tuple[Any, str]]:
+    # Container names are unique across all three lists in a pod, so the
+    # container id stays `<pod uid>-<container name>` for every type.
+    for container in pod.spec.containers or []:
+        yield container, "app"
+    for container in getattr(pod.spec, "init_containers", None) or []:
+        yield container, _container_type(container, "init")
+    for container in getattr(pod.spec, "ephemeral_containers", None) or []:
+        yield container, "ephemeral"
+
+
+def _pod_container_statuses(pod: V1Pod) -> Iterator[Any]:
+    if not pod.status:
+        return
+    for field in (
+        "container_statuses",
+        "init_container_statuses",
+        "ephemeral_container_statuses",
+    ):
+        yield from getattr(pod.status, field, None) or []
+
+
 def _extract_pod_containers(
     pod: V1Pod,
     cluster_name: str,
     claim_by_volume_name: dict[str, str],
-    node_arch: str | None = None,
+    node_platform: NodePlatform | None = None,
 ) -> dict[str, Any]:
-    pod_containers: list[V1Container] = pod.spec.containers
     # A PVC volume marked readOnly at the pod level forces every mount of it to
     # read-only, regardless of the container's own volumeMounts[].readOnly.
     read_only_claim_volumes = {
@@ -52,15 +82,20 @@ def _extract_pod_containers(
         if volume.persistent_volume_claim and volume.persistent_volume_claim.read_only
     }
     containers = dict()
-    for container in pod_containers:
+    container: V1Container
+    for container, container_type in _pod_spec_containers(pod):
         containers[container.name] = {
             "uid": f"{pod.metadata.uid}-{container.name}",
             "name": container.name,
+            "container_type": container_type,
             "image": container.image,
             "namespace": pod.metadata.namespace,
             "pod_id": pod.metadata.uid,
             "image_pull_policy": container.image_pull_policy,
-            "architecture_normalized": node_arch,
+            "architecture_normalized": (
+                node_platform.architecture_normalized if node_platform else None
+            ),
+            "os_normalized": node_platform.os_normalized if node_platform else None,
             "allow_privilege_escalation": None,
             "run_as_non_root": None,
             "run_as_user": None,
@@ -236,24 +271,24 @@ def _extract_pod_containers(
             containers[container.name]["memory_limit"] = None
             containers[container.name]["cpu_limit"] = None
 
-        if pod.status and pod.status.container_statuses:
-            for status in pod.status.container_statuses:
-                if status.name in containers:
-                    _state = "waiting"
-                    if status.state.running:
-                        _state = "running"
-                    elif status.state.terminated:
-                        _state = "terminated"
-                    try:
-                        image_sha = status.image_id.split("@")[1]
-                    except IndexError:
-                        image_sha = None
+    for status in _pod_container_statuses(pod):
+        if status.name not in containers:
+            continue
+        _state = "waiting"
+        if status.state.running:
+            _state = "running"
+        elif status.state.terminated:
+            _state = "terminated"
+        try:
+            image_sha = status.image_id.split("@")[1]
+        except IndexError:
+            image_sha = None
 
-                    containers[status.name]["status_image_id"] = status.image_id
-                    containers[status.name]["status_image_sha"] = image_sha
-                    containers[status.name]["status_ready"] = status.ready
-                    containers[status.name]["status_started"] = status.started
-                    containers[status.name]["status_state"] = _state
+        containers[status.name]["status_image_id"] = status.image_id
+        containers[status.name]["status_image_sha"] = image_sha
+        containers[status.name]["status_ready"] = status.ready
+        containers[status.name]["status_started"] = status.started
+        containers[status.name]["status_state"] = _state
     return containers
 
 
@@ -375,22 +410,22 @@ def _resolve_pod_workload_parent(
 def transform_pods(
     pods: Iterable[V1Pod],
     cluster_name: str,
-    node_arch_map: dict[str, str] | None = None,
+    node_platforms: dict[str, NodePlatform] | None = None,
     replicaset_owner_map: dict[str, str] | None = None,
     workloads_available: bool = True,
 ) -> list[dict[str, Any]]:
     transformed_pods = []
-    arch_map = node_arch_map or {}
+    platforms = node_platforms or {}
     rs_owner_map = replicaset_owner_map or {}
 
     for pod in pods:
-        node_arch = arch_map.get(pod.spec.node_name or "")
+        node_platform = platforms.get(pod.spec.node_name or "")
         claim_by_volume_name = _get_claim_name_by_volume_name(pod)
         containers = _extract_pod_containers(
             pod,
             cluster_name,
             claim_by_volume_name,
-            node_arch=node_arch,
+            node_platform=node_platform,
         )
         volume_secrets, env_secrets = _extract_pod_secrets(pod, cluster_name)
         service_account_name = pod.spec.service_account_name or "default"
@@ -442,7 +477,9 @@ def transform_pods(
                     if pod.spec.node_name
                     else None
                 ),
-                "architecture_normalized": node_arch,
+                "architecture_normalized": (
+                    node_platform.architecture_normalized if node_platform else None
+                ),
                 "labels": _format_pod_labels(pod.metadata.labels),
                 "containers": list(containers.values()),
                 "secret_volume_ids": volume_secrets,
@@ -547,7 +584,7 @@ def sync_pods(
     update_tag: int,
     common_job_parameters: dict[str, Any],
     region: str | None = None,
-    node_arch_map: dict[str, str] | None = None,
+    node_platforms: dict[str, NodePlatform] | None = None,
     replicaset_owner_map: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     pods = get_pods(client)
@@ -561,7 +598,7 @@ def sync_pods(
     transformed_pods = transform_pods(
         pods,
         client.name,
-        node_arch_map=node_arch_map,
+        node_platforms=node_platforms,
         replicaset_owner_map=replicaset_owner_map,
         workloads_available=workloads_available,
     )

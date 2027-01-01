@@ -11,12 +11,13 @@ from typing import Iterable
 from typing import List
 from typing import Mapping
 
-import aioboto3
 import boto3
 import botocore.exceptions
 import neo4j
+from aiobotocore.session import AioSession
 
 from cartography.analysis.aws.analysis import AWS_EC2_ASSET_EXPOSURE_AUTO_SCALING_GROUP
+from cartography.analysis.aws.analysis import AWS_EC2_ASSET_EXPOSURE_INSTANCE
 from cartography.analysis.aws.analysis import AWS_EC2_ASSET_EXPOSURE_JOBS
 from cartography.analysis.aws.analysis import AWS_EC2_IAM_INSTANCE_PROFILE
 from cartography.analysis.aws.analysis import AWS_EC2_KEYPAIR_ANALYSIS_JOBS
@@ -24,6 +25,7 @@ from cartography.analysis.aws.analysis import AWS_ECS_ASSET_EXPOSURE
 from cartography.analysis.aws.analysis import AWS_ECS_NO_MODELED_INTERNET_PATH
 from cartography.analysis.aws.analysis import AWS_EKS_ASSET_EXPOSURE
 from cartography.analysis.aws.analysis import AWS_FOREIGN_ACCOUNTS
+from cartography.analysis.aws.analysis import AWS_IAM_PRINCIPAL_PRIVILEGES
 from cartography.analysis.aws.analysis import AWS_LAMBDA_ECR
 from cartography.analysis.aws.analysis import AWS_LB_CONTAINER_EXPOSURE
 from cartography.analysis.aws.analysis import AWS_LB_NACL_DIRECT
@@ -47,11 +49,17 @@ from . import ec2
 from . import organizations
 from . import resourcegroupstaggingapi
 from . import ssm as ssm_intel
-from .resources import AIOBOTO3_RESOURCE_FUNCTIONS
+from .resources import AIOBOTOCORE_RESOURCE_FUNCTIONS
 from .resources import RESOURCE_FUNCTIONS
 
 stat_handler = get_stats_client(__name__)
 logger = logging.getLogger(__name__)
+
+# AWS can't restore the Middle East (Bahrain) region, and its endpoints refuse
+# connections. Accounts that opted in still list it, so every sync of those
+# accounts fails there, and the syncs that keep data through a regional failure
+# would never run cleanup for them again.
+UNAVAILABLE_AWS_REGIONS = frozenset({"me-south-1"})
 
 
 @dataclass(frozen=True)
@@ -112,8 +120,8 @@ def _sync_one_account(
     common_job_parameters: Dict[str, Any],
     regions: list[str] | None = None,
     aws_requested_syncs: Iterable[str] = RESOURCE_FUNCTIONS.keys(),
-    aioboto3_session: aioboto3.Session | None = None,
-    aioboto3_session_factory: Callable[[], aioboto3.Session] | None = None,
+    aiobotocore_session: AioSession | None = None,
+    aiobotocore_session_factory: Callable[[], AioSession] | None = None,
 ) -> None:
     migrate_legacy_aws_labels(neo4j_session, current_aws_account_id)
 
@@ -145,7 +153,7 @@ def _sync_one_account(
     module_dependencies = {
         "ssm": ["ec2:instance"],
         "ec2:images": ["ec2:instance"],
-        "ec2:autoscalinggroup": ["ec2:launch_templates", "ec2:instance"],
+        "ec2:autoscalinggroup": ["ec2:launch_templates", "ec2:instance", "ec2:subnet"],
         "ec2:load_balancer": ["ec2:subnet", "ec2:instance"],
         "ec2:load_balancer_v2": ["ec2:subnet", "ec2:instance"],
         "ec2:load_balancer_v2:expose": [
@@ -166,7 +174,8 @@ def _sync_one_account(
         # s3/rds/efs create canonical (:...)-[:ENCRYPTED_BY]->(:AWSKMSKey) edges by
         # matching existing AWSKMSKey nodes on their ARN, so kms must sync first.
         "s3": ["kms"],
-        "rds": ["kms"],
+        # rds also links to existing AWSSecretsManagerSecret nodes by ARN.
+        "rds": ["kms", "secretsmanager"],
         "efs": ["kms"],
         # `route53` creates DNS_POINTS_TO edges by matching already-existing target nodes,
         # so selecting it without these produces zero such edges, and cleanup_route53 then
@@ -205,32 +214,32 @@ def _sync_one_account(
     for func_name in RESOURCE_FUNCTIONS:
         if func_name not in requested_syncs_set:
             continue
-        if func_name in AIOBOTO3_RESOURCE_FUNCTIONS and (
-            aioboto3_session_factory is not None or aioboto3_session is None
+        if func_name in AIOBOTOCORE_RESOURCE_FUNCTIONS and (
+            aiobotocore_session_factory is not None or aiobotocore_session is None
         ):
             # Each of these syncs runs its own event loop, and a session's
             # refreshable credentials hold an asyncio.Lock that binds to the first
             # loop whose tasks contend for it. A session reused by a later sync
             # fails its next concurrent credential refresh with "bound to a
             # different event loop".
-            aioboto3_session_factory = aioboto3_session_factory or aioboto3.Session
-            aioboto3_session = aioboto3_session_factory()
+            aiobotocore_session_factory = aiobotocore_session_factory or AioSession
+            aiobotocore_session = aiobotocore_session_factory()
 
         # Skip permission relationships and tags for now because they rely on data already being in the graph
         if func_name == "ecr:image_layers":
             RESOURCE_FUNCTIONS[func_name](
                 neo4j_session,
-                aioboto3_session,
+                aiobotocore_session,
                 regions,
                 current_aws_account_id,
                 update_tag,
                 common_job_parameters,
-                aioboto3_session_factory=aioboto3_session_factory,
+                aiobotocore_session_factory=aiobotocore_session_factory,
             )
         elif func_name == "inspector":
             RESOURCE_FUNCTIONS[func_name](
                 neo4j_session,
-                aioboto3_session,
+                aiobotocore_session,
                 regions,
                 current_aws_account_id,
                 update_tag,
@@ -260,6 +269,14 @@ def _sync_one_account(
     run_typed_analysis_and_ensure_deps(
         AWS_LAMBDA_ECR,
         AWS_LAMBDA_ECR_DEPS,
+        requested_syncs_set,
+        common_job_parameters,
+        neo4j_session,
+    )
+
+    run_typed_analysis_and_ensure_deps(
+        AWS_IAM_PRINCIPAL_PRIVILEGES,
+        AWS_IAM_PRINCIPAL_PRIVILEGES_DEPS,
         requested_syncs_set,
         common_job_parameters,
         neo4j_session,
@@ -305,7 +322,16 @@ def _autodiscover_account_regions(
             account_id,
         )
         raise
-    return regions
+    unavailable_regions = sorted(UNAVAILABLE_AWS_REGIONS.intersection(regions))
+    if unavailable_regions:
+        logger.warning(
+            "Skipping unavailable AWS regions %s for account %s. Cleanup removes the "
+            "data that earlier syncs loaded from them. To sync them anyway, pass every "
+            "region to sync, including them, in --aws-regions.",
+            ", ".join(unavailable_regions),
+            account_id,
+        )
+    return [region for region in regions if region not in UNAVAILABLE_AWS_REGIONS]
 
 
 def _resolve_aws_ssm_public_parameter_prefix_allowlist(
@@ -728,9 +754,9 @@ def _sync_multiple_accounts(
                 common_job_parameters,
                 regions=regions,
                 aws_requested_syncs=aws_requested_syncs,  # Could be replaced later with per-account requested syncs
-                aioboto3_session_factory=partial(
-                    aioboto3.Session,
-                    **session_kwargs,
+                aiobotocore_session_factory=partial(
+                    AioSession,
+                    profile=profile_name if use_explicit_profile else None,
                 ),
             )
         except Exception as e:
@@ -786,6 +812,7 @@ AWS_EC2_IAM_INSTANCE_PROFILE_DEPS = {
     "ec2:instance",
 }
 AWS_LAMBDA_ECR_DEPS = {"ecr", "lambda_function"}
+AWS_IAM_PRINCIPAL_PRIVILEGES_DEPS = {"iam"}
 AWS_LB_NACL_DIRECT_DEPS = {
     "ec2:network_acls",
     "ec2:load_balancer_v2",
@@ -815,9 +842,17 @@ AWS_EC2_ASSET_EXPOSURE_DEPS = {
     "ec2:load_balancer",
     "ec2:load_balancer_v2",
 }
-AWS_EC2_ASSET_EXPOSURE_AUTO_SCALING_GROUP_DEPS = AWS_EC2_ASSET_EXPOSURE_DEPS | {
-    "ec2:autoscalinggroup"
+# The instance job also follows ip-target exposure from an AWSEC2PrivateIp to the instance that owns
+# its ENI, so it needs the ENI sync and the IP-target EXPOSE edges too. Without them, a partial sync
+# would clear an instance's elbv2 flag and never restore it.
+AWS_EC2_ASSET_EXPOSURE_INSTANCE_DEPS = AWS_EC2_ASSET_EXPOSURE_DEPS | {
+    "ec2:load_balancer_v2:expose",
+    "ec2:network_interface",
 }
+# The Auto Scaling group job copies the instance flags, so it needs everything the instance job does.
+AWS_EC2_ASSET_EXPOSURE_AUTO_SCALING_GROUP_DEPS = (
+    AWS_EC2_ASSET_EXPOSURE_INSTANCE_DEPS | {"ec2:autoscalinggroup"}
+)
 # Both the ECS internet-exposure property and the LB->container edge gate on lb.exposed_internet, so
 # they must require the full producer dependency set above: otherwise a partial sync that skips the
 # producer would leave a stale exposed_internet flag and let these consumers label/link containers
@@ -885,6 +920,17 @@ def _perform_aws_analysis(
         neo4j_session,
     )
 
+    # DEPRECATED: compatibility migration for the AWSNameServer.zoneid property. It
+    # runs once per sync rather than once per account because it reads every name
+    # server. Remove in v1.0.0.
+    run_analysis_and_ensure_deps(
+        "aws_route53_nameserver_zoneid_migration.json",
+        {"route53"},
+        requested_syncs_as_set,
+        common_job_parameters,
+        neo4j_session,
+    )
+
     # DEPRECATED: cleanup for pre-data-model AWS nodes with no sub-resource edge,
     # which no module's cleanup reaches; remove in v1.0.0 with AWS_LABEL_MIGRATIONS.
     run_analysis_and_ensure_deps(
@@ -897,7 +943,9 @@ def _perform_aws_analysis(
 
     for job in AWS_EC2_ASSET_EXPOSURE_JOBS:
         dependencies = AWS_EC2_ASSET_EXPOSURE_DEPS
-        if job is AWS_EC2_ASSET_EXPOSURE_AUTO_SCALING_GROUP:
+        if job is AWS_EC2_ASSET_EXPOSURE_INSTANCE:
+            dependencies = AWS_EC2_ASSET_EXPOSURE_INSTANCE_DEPS
+        elif job is AWS_EC2_ASSET_EXPOSURE_AUTO_SCALING_GROUP:
             dependencies = AWS_EC2_ASSET_EXPOSURE_AUTO_SCALING_GROUP_DEPS
         run_typed_analysis_and_ensure_deps(
             job,
@@ -978,6 +1026,7 @@ def start_aws_ingestion(neo4j_session: neo4j.Session, config: Config) -> None:
         "aws_guardduty_severity_threshold": config.aws_guardduty_severity_threshold,
         "aws_cloudtrail_management_events_lookback_hours": config.aws_cloudtrail_management_events_lookback_hours,
         "experimental_aws_inspector_batch": config.experimental_aws_inspector_batch,
+        "aws_inspector_ecr_in_use_days": config.aws_inspector_ecr_in_use_days,
         "aws_tagging_api_cleanup_batch": config.aws_tagging_api_cleanup_batch,
         "aws_ssm_public_parameter_prefix_allowlist": aws_ssm_public_parameter_prefix_allowlist,
     }

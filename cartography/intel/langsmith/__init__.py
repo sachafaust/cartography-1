@@ -14,6 +14,7 @@ import cartography.intel.langsmith.workspace_resources
 import cartography.intel.langsmith.workspaces
 from cartography.config import Config
 from cartography.intel.langsmith.util import LangSmithClient
+from cartography.util import run_analysis_job
 from cartography.util import timeit
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,15 @@ def start_langsmith_ingestion(neo4j_session: neo4j.Session, config: Config) -> N
             neo4j_session, client, org_id, org_common_job_parameters
         )
 
+        # DEPRECATED: moves graphs written by earlier versions onto the workspace
+        # sub-resource; will be removed in v1.0.0. It runs before the workspace sync,
+        # whose cascading cleanup reaches a deleted workspace's nodes through RESOURCE.
+        run_analysis_job(
+            "langsmith_workspace_scope_migration.json",
+            neo4j_session,
+            org_common_job_parameters,
+        )
+
         workspaces = cartography.intel.langsmith.workspaces.sync(
             neo4j_session, client, org_id, org_common_job_parameters
         )
@@ -97,10 +107,13 @@ def start_langsmith_ingestion(neo4j_session: neo4j.Session, config: Config) -> N
             neo4j_session, client, org_id, user_lookup, org_common_job_parameters
         )
 
-        agents, workspace_by_deployment, agents_complete = (
-            cartography.intel.langsmith.deployments.sync(
-                neo4j_session, client, org_id, workspaces, org_common_job_parameters
-            )
+        agents, agent_workspace_ids = cartography.intel.langsmith.deployments.sync(
+            neo4j_session,
+            client,
+            org_id,
+            workspaces,
+            user_lookup,
+            org_common_job_parameters,
         )
 
         cartography.intel.langsmith.agent_auth.sync(
@@ -109,9 +122,8 @@ def start_langsmith_ingestion(neo4j_session: neo4j.Session, config: Config) -> N
             org_id,
             workspaces,
             agents,
-            workspace_by_deployment,
             user_lookup,
-            agents_complete,
+            agent_workspace_ids,
             org_common_job_parameters,
         )
 

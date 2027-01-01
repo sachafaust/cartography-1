@@ -166,6 +166,16 @@ def test_sync_github_repos(
         ),
     }
 
+    # Assert - Verify pushedat, including a repo for which GitHub reports none
+    assert check_nodes(neo4j_session, "GitHubRepository", ["id", "pushedat"]) == {
+        ("https://github.com/simpsoncorp/sample_repo", "2020-01-03T08:00:00Z"),
+        ("https://github.com/simpsoncorp/SampleRepo2", None),
+        (
+            "https://github.com/cartography-cncf/cartography",
+            "2020-08-30T12:00:00Z",
+        ),
+    }
+
     # Assert - Verify the fork attribute is projected onto the CodeRepository ontology label
     assert check_nodes(neo4j_session, "CodeRepository", ["id", "_ont_fork"]) == {
         ("https://github.com/simpsoncorp/sample_repo", False),
@@ -333,6 +343,20 @@ def test_sync_github_repo_collaborators(
         rel_direction_right=True,
     ) == {
         ("ramonpetgrave64", "cartography"),
+    }
+
+    # DIRECT_COLLAB_MODERATE, including GitHub's deprecated TRIAGE_PLUS name
+    assert check_rels(
+        neo4j_session,
+        "GitHubUser",
+        "username",
+        "GitHubRepository",
+        "name",
+        "DIRECT_COLLAB_MODERATE",
+        rel_direction_right=True,
+    ) == {
+        ("direct_moderator", "cartography"),
+        ("direct_triage_plus", "cartography"),
     }
 
     # DIRECT_COLLAB_MAINTAIN

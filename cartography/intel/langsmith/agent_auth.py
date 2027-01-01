@@ -11,14 +11,19 @@ and none is returned by the endpoints used here.
 """
 
 import logging
+import re
 from typing import Any
 
 import neo4j
+import requests
 
 from cartography.client.core.tx import load
+from cartography.intel.langsmith.util import agent_node_id
 from cartography.intel.langsmith.util import cleanup_if_complete
+from cartography.intel.langsmith.util import group_by_workspace
 from cartography.intel.langsmith.util import LangSmithClient
 from cartography.intel.langsmith.util import LangSmithFetchError
+from cartography.intel.langsmith.util import load_by_workspace
 from cartography.intel.langsmith.util import resolve_ls_user_id
 from cartography.models.langsmith.agent import LangSmithAgentSchema
 from cartography.models.langsmith.agentcredential import LangSmithAgentCredentialSchema
@@ -26,6 +31,12 @@ from cartography.models.langsmith.oauthprovider import LangSmithOAuthProviderSch
 from cartography.util import timeit
 
 logger = logging.getLogger(__name__)
+
+# Agent auth keys connections on assistant ids, which LangGraph issues as UUIDs. Agent
+# registry ids are user-chosen slugs the route can't resolve: it answers 400 or 500.
+_ASSISTANT_ID = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
 
 @timeit
@@ -35,15 +46,12 @@ def sync(
     org_id: str,
     workspaces: list[dict[str, Any]],
     agents: list[dict[str, Any]],
-    workspace_by_deployment: dict[str, str],
     user_lookup: dict[str, str],
-    agents_complete: bool,
+    agent_workspace_ids: set[str],
     common_job_parameters: dict[str, Any],
 ) -> None:
     providers, providers_complete = get_providers(client, org_id, workspaces)
-    connections, connections_complete = get_connections(
-        client, org_id, agents, workspace_by_deployment
-    )
+    connections, unread_workspace_ids = get_connections(client, org_id, agents)
     # Resolve each credential's provider slug to that provider's UUID within this
     # organization. Slugs are operator-chosen, so matching on one would happily link a
     # credential to another organization's identically named provider.
@@ -56,13 +64,8 @@ def sync(
     # A credential can name an agent that no deployment reported, so top up the inventory.
     extra_agents = transform_missing_agents(credentials, agents)
 
-    load_agent_auth(
-        neo4j_session,
-        agents + extra_agents,
-        providers,
-        credentials,
-        org_id,
-        common_job_parameters["UPDATE_TAG"],
+    load_providers(
+        neo4j_session, providers, org_id, common_job_parameters["UPDATE_TAG"]
     )
     cleanup_if_complete(
         neo4j_session,
@@ -70,22 +73,25 @@ def sync(
         providers_complete,
         common_job_parameters,
     )
-    # Credentials are only fetched for agents we know about, and agents are loaded by
-    # both this module and the deployments sync, so both depend on a complete agent
-    # inventory. A cold deployment must not be mistaken for "these no longer exist".
-    agents_and_connections_complete = agents_complete and connections_complete
-    # A credential's FOR_PROVIDER edge is resolved through the provider listing, so
-    # cleaning credentials after a failed provider fetch would prune those edges.
-    cleanup_if_complete(
-        neo4j_session,
-        LangSmithAgentCredentialSchema(),
-        agents_and_connections_complete and providers_complete,
-        common_job_parameters,
-    )
-    cleanup_if_complete(
+    # Connections are only fetched for agents we know about, and an agent can be known
+    # only through its connections, so both need the workspace's agents and connections
+    # read in full. A cold deployment must not be mistaken for "these no longer exist".
+    complete_workspace_ids = agent_workspace_ids - unread_workspace_ids
+    # Agents must land before credentials so the HAS_CREDENTIAL edges match.
+    load_by_workspace(
         neo4j_session,
         LangSmithAgentSchema(),
-        agents_and_connections_complete,
+        group_by_workspace(agents + extra_agents, workspaces),
+        complete_workspace_ids,
+        common_job_parameters,
+    )
+    # A credential's FOR_PROVIDER edge is resolved through the provider listing, so
+    # cleaning credentials after a failed provider fetch would prune those edges.
+    load_by_workspace(
+        neo4j_session,
+        LangSmithAgentCredentialSchema(),
+        group_by_workspace(credentials, workspaces),
+        complete_workspace_ids if providers_complete else set(),
         common_job_parameters,
     )
 
@@ -99,33 +105,62 @@ def get_providers(
     """
     Fetch the OAuth providers agents can obtain tokens from.
 
-    Provider records are organization-scoped, but the route is gated on the
-    workspace-scoped deployments:read permission, so it is called per workspace and the
-    results are deduplicated.
+    Neither route depends on the workspace: /v2/auth/providers lists the organization's
+    providers, and /v2/auth/platform-providers lists a global, platform-owned set. Both
+    are gated on the workspace-scoped deployments:read permission, though, so each is
+    tried workspace by workspace until one answers. The listing is complete once both
+    have answered.
     """
     providers: dict[str, dict[str, Any]] = {}
     complete = True
-    for workspace in workspaces:
-        for path, is_platform in (
-            ("/v2/auth/providers", False),
-            ("/v2/auth/platform-providers", True),
-        ):
-            try:
-                rows = client.get(
-                    path, org_id=org_id, tenant_id=workspace["id"], host=True
-                )
-            except LangSmithFetchError as err:
-                logger.warning(
-                    "Skipping LangSmith %s for workspace %s: %s",
-                    path,
-                    workspace["id"],
-                    err,
-                )
-                complete = complete and err.not_found
-                continue
-            for row in rows:
-                providers[row["id"]] = transform_provider(row, is_platform=is_platform)
+    for path, is_platform in (
+        ("/v2/auth/providers", False),
+        ("/v2/auth/platform-providers", True),
+    ):
+        rows, ok = _first_readable(client, org_id, workspaces, path)
+        complete = complete and ok
+        for row in rows:
+            providers[row["id"]] = transform_provider(row, is_platform=is_platform)
     return list(providers.values()), complete
+
+
+def _first_readable(
+    client: LangSmithClient,
+    org_id: str,
+    workspaces: list[dict[str, Any]],
+    path: str,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Read a workspace-independent listing through the first workspace that allows it."""
+    failed: list[str] = []
+    last_error: LangSmithFetchError | None = None
+    for workspace in workspaces:
+        try:
+            rows = client.get(path, org_id=org_id, tenant_id=workspace["id"], host=True)
+        except LangSmithFetchError as err:
+            if err.not_found:
+                # The route is not served for this organization: nothing to list.
+                return [], True
+            failed.append(workspace["id"])
+            last_error = err
+            continue
+        if failed:
+            logger.debug(
+                "LangSmith %s failed in %d workspace(s) before one answered",
+                path,
+                len(failed),
+            )
+        return rows, True
+    if not workspaces:
+        # Nothing was read, so this is not a complete, empty answer: report it
+        # incomplete so provider cleanup keeps what an earlier sync found.
+        return [], False
+    logger.warning(
+        "Skipping LangSmith %s: it failed in all %d workspace(s); last error: %s",
+        path,
+        len(failed),
+        last_error,
+    )
+    return [], False
 
 
 @timeit
@@ -133,52 +168,58 @@ def get_connections(
     client: LangSmithClient,
     org_id: str,
     agents: list[dict[str, Any]],
-    workspace_by_deployment: dict[str, str],
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], set[str]]:
     """
-    Fetch each agent's OAuth connections.
+    Fetch each agent's OAuth connections in the workspace the agent belongs to, and
+    return the workspaces where an agent's connections could not be read.
 
     This route takes the agent from the path rather than from the caller's identity, so it
-    gives the organization-wide view of which agent holds which user's token. It is
-    workspace-scoped, so each agent is queried in the workspaces of the deployments that
-    serve it.
+    gives the organization-wide view of which agent holds which user's token.
     """
     connections: dict[str, dict[str, Any]] = {}
-    complete = True
-    for agent in agents:
-        # The API is keyed by the raw assistant id; agent["id"] is namespaced by
-        # organization for the graph and is not a valid path segment here.
-        assistant_id = agent["assistant_id"]
-        workspace_ids = sorted(
-            {
-                workspace_by_deployment[deployment_id]
-                for deployment_id in agent.get("deployment_ids") or []
-                if deployment_id in workspace_by_deployment
-            }
-        )
-        for workspace_id in workspace_ids:
-            try:
-                payload = client.get(
-                    f"/v2/auth/agents/{assistant_id}/connections",
-                    org_id=org_id,
-                    tenant_id=workspace_id,
-                    host=True,
+    unread_workspace_ids: set[str] = set()
+    for agent_id, workspace_id in sorted(
+        {
+            (agent["agent_id"], agent["workspace_id"])
+            for agent in agents
+            if _ASSISTANT_ID.match(agent["agent_id"] or "")
+        }
+    ):
+        try:
+            payload = client.get(
+                f"/v2/auth/agents/{agent_id}/connections",
+                org_id=org_id,
+                tenant_id=workspace_id,
+                host=True,
+            )
+        except LangSmithFetchError as err:
+            # 404 means agent auth has never seen this agent: it holds no
+            # connections. Anything else hides connections that may exist.
+            if not err.not_found:
+                logger.warning(
+                    "Skipping LangSmith connections for agent %s in workspace %s: %s",
+                    agent_id,
+                    workspace_id,
+                    err,
                 )
-            except LangSmithFetchError as err:
-                # 404 means agent auth has never seen this agent: it holds no
-                # connections. Anything else hides connections that may exist.
-                if not err.not_found:
-                    logger.warning(
-                        "Skipping LangSmith connections for agent %s in workspace %s: %s",
-                        assistant_id,
-                        workspace_id,
-                        err,
-                    )
-                    complete = False
-                continue
-            for row in payload.get("data") or []:
-                connections.setdefault(row["id"], row)
-    return list(connections.values()), complete
+                unread_workspace_ids.add(workspace_id)
+            continue
+        except requests.HTTPError as err:
+            # LangSmith answers 400 for some agents. One agent must not fail the sync,
+            # but its connections may still exist, so they must not be cleaned up.
+            if err.response is None or err.response.status_code != 400:
+                raise
+            logger.warning(
+                "Skipping LangSmith connections for agent %s in workspace %s: %s",
+                agent_id,
+                workspace_id,
+                err,
+            )
+            unread_workspace_ids.add(workspace_id)
+            continue
+        for row in payload.get("data") or []:
+            connections.setdefault(row["id"], {**row, "workspace_id": workspace_id})
+    return list(connections.values()), unread_workspace_ids
 
 
 def transform_provider(
@@ -226,15 +267,15 @@ def transform_credentials(
         transformed.append(
             {
                 "id": connection["id"],
-                # Namespaced to match the agent node, which is namespaced because
-                # LangSmith derives assistant ids from graphs and they can repeat across
-                # organizations.
                 "agent_id": (
-                    f"{org_id}|{connection['agent_id']}"
+                    agent_node_id(
+                        org_id, connection["workspace_id"], connection["agent_id"]
+                    )
                     if connection.get("agent_id")
                     else None
                 ),
-                "assistant_id": connection.get("agent_id"),
+                "raw_agent_id": connection.get("agent_id"),
+                "workspace_id": connection["workspace_id"],
                 "provider_id": connection.get("provider_id"),
                 "provider_uuid": (
                     provider_uuid_by_slug.get(connection["provider_id"])
@@ -244,6 +285,7 @@ def transform_credentials(
                 "provider_account_label": connection.get("provider_account_label"),
                 "scopes": connection.get("scopes") or [],
                 "expires_at": connection.get("expires_at"),
+                "status": connection.get("status"),
                 "oauth_token_id": connection.get("oauth_token_id"),
                 "created_at": connection.get("created_at"),
                 "owner_ls_user_id": resolve_ls_user_id(
@@ -267,40 +309,25 @@ def transform_missing_agents(
             continue
         extra[agent_id] = {
             "id": agent_id,
-            "assistant_id": credential.get("assistant_id"),
+            "agent_id": credential.get("raw_agent_id"),
+            "workspace_id": credential.get("workspace_id"),
+            "environments": [],
             "deployment_ids": [],
         }
     return list(extra.values())
 
 
 @timeit
-def load_agent_auth(
+def load_providers(
     neo4j_session: neo4j.Session,
-    agents: list[dict[str, Any]],
     providers: list[dict[str, Any]],
-    credentials: list[dict[str, Any]],
     org_id: str,
     update_tag: int,
 ) -> None:
-    # Agents and providers must land before credentials so the credential edges match.
-    load(
-        neo4j_session,
-        LangSmithAgentSchema(),
-        agents,
-        lastupdated=update_tag,
-        ORG_ID=org_id,
-    )
     load(
         neo4j_session,
         LangSmithOAuthProviderSchema(),
         providers,
-        lastupdated=update_tag,
-        ORG_ID=org_id,
-    )
-    load(
-        neo4j_session,
-        LangSmithAgentCredentialSchema(),
-        credentials,
         lastupdated=update_tag,
         ORG_ID=org_id,
     )

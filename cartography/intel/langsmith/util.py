@@ -1,12 +1,15 @@
 import logging
-import threading
 from typing import Any
+from urllib.parse import SplitResult
+from urllib.parse import urlsplit
+from urllib.parse import urlunsplit
 
 import neo4j
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3 import Retry
 
+from cartography.client.core.tx import load
 from cartography.graph.job import GraphJob
 from cartography.models.core.nodes import CartographyNodeSchema
 
@@ -19,18 +22,40 @@ _TIMEOUT = (60, 60)
 # LangSmith's member endpoints cap `limit` at 500. Deployments cap it at 100.
 _MEMBER_PAGE_SIZE = 500
 _DEPLOYMENT_PAGE_SIZE = 100
-# Cursor-paginated listings, such as user groups, cap `page_size` at 100.
+# Cursor-paginated listings, such as user groups and agents, cap `page_size` at 100.
 _CURSOR_PAGE_SIZE = 100
-# Assistant searches run concurrently across deployments, so one scaled-to-zero
-# deployment waking slowly no longer holds up the rest. That makes a tighter read
-# timeout safe, and it bounds the worst case for a workspace full of idle deployments.
-_ASSISTANT_TIMEOUT = (5, 15)
 _RETRY_STATUSES = [429, 500, 502, 503, 504]
+
+
+class CrossHostRedirect(requests.RequestException):
+    """Raised instead of following a redirect that leaves the host it came from."""
+
+
+class _LangSmithSession(requests.Session):
+    """
+    A session that keeps the LangSmith key on the host it was sent to.
+
+    requests drops only the Authorization header when a redirect leaves the host, so the
+    key in X-Api-Key would follow the redirect.
+    """
+
+    def rebuild_auth(
+        self,
+        prepared_request: requests.PreparedRequest,
+        response: requests.Response,
+    ) -> None:
+        if self.should_strip_auth(  # type: ignore[no-untyped-call]
+            response.request.url, prepared_request.url
+        ):
+            raise CrossHostRedirect("redirected to another host")
+        super().rebuild_auth(  # type: ignore[no-untyped-call]
+            prepared_request, response
+        )
 
 
 def _build_session() -> requests.Session:
     """Build a session with the shared retry policy."""
-    session = requests.Session()
+    session = _LangSmithSession()
     retry_policy = Retry(
         total=5,
         backoff_factor=1,
@@ -41,27 +66,6 @@ def _build_session() -> requests.Session:
     )
     session.mount("https://", HTTPAdapter(max_retries=retry_policy))
     session.mount("http://", HTTPAdapter(max_retries=retry_policy))
-    return session
-
-
-def _build_assistant_session() -> requests.Session:
-    """
-    Build a session for the read-only assistant search, which is expressed as a POST.
-
-    Throttling and transient 5xx responses are retried, but read timeouts are not: a
-    scaled-to-zero deployment that times out once will time out again, and retrying it
-    would multiply the worst case the tight timeout exists to bound.
-    """
-    session = requests.Session()
-    retry_policy = Retry(
-        total=3,
-        read=0,
-        backoff_factor=1,
-        status_forcelist=_RETRY_STATUSES,
-        allowed_methods=["POST"],
-        respect_retry_after_header=True,
-    )
-    session.mount("https://", HTTPAdapter(max_retries=retry_policy))
     return session
 
 
@@ -99,21 +103,6 @@ class LangSmithClient:
         self.api_url = api_url.rstrip("/")
         self.host_api_url = host_api_url.rstrip("/")
         self._session = _build_session()
-        self._thread_local = threading.local()
-
-    @property
-    def _worker_session(self) -> requests.Session:
-        """
-        A session private to the calling thread.
-
-        requests.Session is not guaranteed thread-safe, and assistant searches run on a
-        thread pool, so each worker gets its own rather than sharing the client's.
-        """
-        session = getattr(self._thread_local, "session", None)
-        if session is None:
-            session = _build_assistant_session()
-            self._thread_local.session = session
-        return session
 
     def _headers(self, org_id: str | None, tenant_id: str | None) -> dict[str, str]:
         headers = {"X-Api-Key": self._pat}
@@ -224,24 +213,29 @@ class LangSmithClient:
         self,
         path: str,
         *,
+        key: str = "items",
+        params: dict[str, Any] | None = None,
         org_id: str | None = None,
         tenant_id: str | None = None,
         page_size: int = _CURSOR_PAGE_SIZE,
     ) -> list[dict[str, Any]]:
         """
         Page through an endpoint that returns ``{"items": [...], "next_cursor": ...}``,
-        such as the user group listings.
+        such as the user group and agent registry listings. ``key`` names the field that
+        holds the rows when it isn't ``items``.
         """
         results: list[dict[str, Any]] = []
         cursor: str | None = None
         seen: set[str] = set()
         while True:
-            params: dict[str, Any] = {"page_size": page_size}
+            page_params = {**(params or {}), "page_size": page_size}
             if cursor:
-                params["cursor"] = cursor
-            payload = self.get(path, params=params, org_id=org_id, tenant_id=tenant_id)
+                page_params["cursor"] = cursor
+            payload = self.get(
+                path, params=page_params, org_id=org_id, tenant_id=tenant_id
+            )
             # Indexed rather than defaulted, for the same reason as the envelope listing.
-            results.extend(payload["items"])
+            results.extend(payload[key])
             cursor = payload.get("next_cursor")
             if not cursor:
                 return results
@@ -250,78 +244,29 @@ class LangSmithClient:
                 raise LangSmithFetchError(path, None, "repeated pagination cursor")
             seen.add(cursor)
 
-    def search_assistants(
-        self,
-        deployment_url: str,
-        tenant_id: str,
-        page_size: int = 100,
-    ) -> tuple[list[dict[str, Any]], bool]:
-        """
-        List the assistants (agents) served by one deployment.
 
-        LangSmith agent ids are assistant ids, and they live on each deployment's own data
-        plane rather than in the control plane. This is the only way to enumerate them, and
-        it is what makes the agent-to-user OAuth graph reachable.
+def host_of(parts: SplitResult) -> str:
+    """Return a URL's host and port, without any userinfo."""
+    return parts.netloc.rpartition("@")[2].lower()
 
-        Expressed as a POST because /assistants/search is a search; it reads and never
-        mutates. The deployment API key check is tenant-scoped, so X-Tenant-Id is required:
-        without it the data plane answers 403 "API key tenant mismatch".
 
-        Returns the assistants and whether the listing completed. A failure must not be
-        reported as an empty inventory, because callers use that inventory to decide what
-        to delete.
+def without_credentials(url: str | None) -> str | None:
+    """
+    Drop the parts of a URL that can carry a credential: userinfo, query and fragment.
 
-        Redirects are refused. The deployment host comes from API data rather than from
-        operator configuration, and requests only strips the Authorization header when a
-        redirect changes host — a custom header like X-Api-Key would be forwarded intact,
-        handing an organization-admin token to whatever the redirect names.
-        """
-        if not deployment_url.lower().startswith("https://"):
-            logger.warning(
-                "Refusing to send credentials to non-HTTPS deployment URL for tenant %s",
-                tenant_id,
-            )
-            return [], False
-
-        assistants: list[dict[str, Any]] = []
-        offset = 0
-        url = deployment_url.rstrip("/") + "/assistants/search"
-        headers = {"X-Api-Key": self._pat, "X-Tenant-Id": tenant_id}
-        while True:
-            try:
-                response = self._worker_session.post(
-                    url,
-                    json={"limit": page_size, "offset": offset},
-                    headers=headers,
-                    timeout=_ASSISTANT_TIMEOUT,
-                    allow_redirects=False,
-                )
-            except requests.RequestException as err:
-                logger.warning("Assistant search failed for a deployment: %s", err)
-                return assistants, False
-            if response.is_redirect or response.is_permanent_redirect:
-                logger.warning(
-                    "Refusing to follow a redirect from a deployment's assistant search "
-                    "(status %s): following it would forward the API key to another host.",
-                    response.status_code,
-                )
-                return assistants, False
-            if response.status_code != 200:
-                logger.warning(
-                    "Assistant search returned %s for a deployment",
-                    response.status_code,
-                )
-                return assistants, False
-            page = response.json()
-            if not isinstance(page, list):
-                logger.warning(
-                    "Assistant search returned an unexpected shape for a deployment"
-                )
-                return assistants, False
-            assistants.extend(page)
-            if len(page) < page_size:
-                return assistants, True
-            offset += len(page)
+    Repository, endpoint and custom domain URLs come from operators, who sometimes embed
+    a token in them. A URL that can't be parsed can't be cleaned, so it is dropped.
+    """
+    if not url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if not parts.netloc:
+        # No scheme, such as the scp-style git@host:owner/repo.
+        return url.split("?", 1)[0].split("#", 1)[0].rpartition("@")[2]
+    return urlunsplit((parts.scheme, host_of(parts), parts.path, "", ""))
 
 
 def org_scoped_id(org_id: str, raw_id: str | None) -> str | None:
@@ -332,6 +277,16 @@ def org_scoped_id(org_id: str, raw_id: str | None) -> str | None:
     organization's cleanup would prune the other's relationships on them.
     """
     return f"{org_id}|{raw_id}" if raw_id else None
+
+
+def agent_node_id(org_id: str, workspace_id: str, agent_id: str) -> str:
+    """
+    Namespace an agent id by organization and workspace.
+
+    Users choose agent ids per workspace, so one id, such as ``default``, names a
+    different agent in each workspace that uses it.
+    """
+    return f"{org_id}|{workspace_id}|{agent_id}"
 
 
 def build_user_lookup(
@@ -369,6 +324,18 @@ def resolve_ls_user_id(candidate: str | None, lookup: dict[str, str]) -> str | N
     return lookup.get(candidate) or lookup.get(str(candidate).lower())
 
 
+def group_by_workspace(
+    rows: list[dict[str, Any]], workspaces: list[dict[str, Any]]
+) -> dict[str, list[dict[str, Any]]]:
+    """Group rows by their workspace_id, with an empty list for a workspace with none."""
+    grouped: dict[str, list[dict[str, Any]]] = {
+        workspace["id"]: [] for workspace in workspaces
+    }
+    for row in rows:
+        grouped[row["workspace_id"]].append(row)
+    return grouped
+
+
 def cleanup_if_complete(
     neo4j_session: neo4j.Session,
     schema: CartographyNodeSchema,
@@ -390,3 +357,52 @@ def cleanup_if_complete(
         )
         return
     GraphJob.from_node_schema(schema, common_job_parameters).run(neo4j_session)
+
+
+def load_by_workspace(
+    neo4j_session: neo4j.Session,
+    schema: CartographyNodeSchema,
+    rows_by_workspace: dict[str, list[dict[str, Any]]],
+    complete_workspace_ids: set[str],
+    common_job_parameters: dict[str, Any],
+) -> None:
+    """
+    Load a workspace-scoped schema, then clean it up in each workspace read in full.
+
+    ``rows_by_workspace`` names every workspace that was attempted, with an empty list
+    for one that could not be read, so that skipped cleanups can be reported.
+    The schema's sub-resource is its workspace, so cleanup only ever touches one
+    workspace at a time. A workspace the credential could not read, or read only in
+    part, keeps its existing nodes; every other workspace is cleaned up as usual.
+    """
+    for workspace_id, rows in rows_by_workspace.items():
+        load(
+            neo4j_session,
+            schema,
+            rows,
+            lastupdated=common_job_parameters["UPDATE_TAG"],
+            WORKSPACE_ID=workspace_id,
+        )
+    for workspace_id in sorted(complete_workspace_ids):
+        cleanup_workspace(neo4j_session, schema, workspace_id, common_job_parameters)
+    skipped = set(rows_by_workspace) - complete_workspace_ids
+    if skipped:
+        logger.warning(
+            "Skipping %s cleanup in %d LangSmith workspace(s) that could not be read in "
+            "full (%s); their existing nodes are kept.",
+            schema.label,
+            len(skipped),
+            ", ".join(sorted(skipped)),
+        )
+
+
+def cleanup_workspace(
+    neo4j_session: neo4j.Session,
+    schema: CartographyNodeSchema,
+    workspace_id: str,
+    common_job_parameters: dict[str, Any],
+) -> None:
+    """Run a workspace-scoped schema's standard cleanup for one workspace."""
+    GraphJob.from_node_schema(
+        schema, {**common_job_parameters, "WORKSPACE_ID": workspace_id}
+    ).run(neo4j_session)
